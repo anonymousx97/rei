@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,11 +51,12 @@ MAX_SNIPPET_CHARS = 240
 MAX_SCROLL_STEPS = 8
 MAX_SCROLL_BUDGET_MS = 3000
 SCROLL_SETTLE_MS = 300
+SCROLL_SETTLE_RETRIES = 3
 VERIFY_DELAY_MS = 350
 SWIPE_DURATION_MS = 220
 MAX_GESTURE_COORD = 16384
-SEND_INITIAL_DELAY_MS = 120
-SEND_POLL_MS = 80
+SEND_INITIAL_DELAY_MS = 250
+SEND_POLL_MS = 200
 SEND_UNCHANGED_SETTLE_MS = 300
 SEND_WAIT_MS = 800
 
@@ -101,18 +102,30 @@ def _take(raw: str | None, max_chars: int) -> str | None:
     return text[:max_chars]
 
 
-def _is_descendant(node: sdk.Node, ancestor_ref: int | None, by_ref: dict[int, sdk.Node]) -> bool:
-    if ancestor_ref is None:
-        return False
+def _as_dict(raw: dict[str, Any] | str | None) -> dict[str, Any] | None:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _walk_ancestors(node: sdk.Node, by_ref: dict[int, sdk.Node], max_steps: int = 64) -> Iterator[int]:
     cur = node.parent
-    steps = 0
-    while cur is not None and steps < 64:
-        if cur == ancestor_ref:
-            return True
+    for _ in range(max_steps):
+        if cur is None:
+            return
+        yield cur
         parent = by_ref.get(cur)
         cur = parent.parent if parent is not None else None
-        steps += 1
-    return False
+
+
+def _is_descendant(node: sdk.Node, ancestor_ref: int | None, by_ref: dict[int, sdk.Node]) -> bool:
+    return ancestor_ref is not None and any(ref == ancestor_ref for ref in _walk_ancestors(node, by_ref))
 
 
 def _find_owning_row(
@@ -120,16 +133,53 @@ def _find_owning_row(
     by_ref: dict[int, sdk.Node],
     row_ref_to_idx: dict[int, int],
 ) -> int | None:
-    cur = node.parent
-    steps = 0
-    while cur is not None and steps < 64:
-        idx = row_ref_to_idx.get(cur)
-        if idx is not None:
-            return idx
-        parent = by_ref.get(cur)
-        cur = parent.parent if parent is not None else None
-        steps += 1
-    return None
+    return next((row_ref_to_idx[ref] for ref in _walk_ancestors(node, by_ref) if ref in row_ref_to_idx), None)
+
+
+def _build_row(row: sdk.Node, descendants: list[sdk.Node], by_ref: dict[int, sdk.Node]) -> _Row:
+    bubble_refs = [d.ref for d in descendants if d.id == ID_QUOTED_BUBBLE and d.ref is not None]
+    main_nodes: list[sdk.Node] = []
+    bubble_nodes: list[sdk.Node] = []
+    for d in descendants:
+        target = bubble_nodes if any(_is_descendant(d, b_ref, by_ref) for b_ref in bubble_refs) else main_nodes
+        target.append(d)
+
+    def _first(nodes: list[sdk.Node], view_id: str, attr: str = "text", fallback: str | None = None) -> str | None:
+        hit = next((n for n in nodes if n.id == view_id), None)
+        if hit is None:
+            return None
+        val = getattr(hit, attr)
+        return _norm(val if (val is not None or fallback is None) else getattr(hit, fallback))
+
+    sender = _first(main_nodes, ID_NAME_IN_GROUP)
+    primary_body = _first(main_nodes, ID_MESSAGE_TEXT) or _first(main_nodes, ID_STICKER_IMAGE, attr="desc")
+    date_txt = _first(main_nodes, ID_DATE)
+    has_status = any(n.id == ID_STATUS for n in main_nodes)
+    quoted_sender = _first(bubble_nodes, ID_QUOTED_TITLE, fallback="desc")
+    quoted_body = _first(bubble_nodes, ID_QUOTED_TEXT, fallback="desc")
+    row_kind = row.id[len(ID_ROW_PREFIX) :] if (row.id and row.id.startswith(ID_ROW_PREFIX)) else ""
+    sig = "\x1f".join(
+        [
+            row_kind,
+            sender or "",
+            primary_body or "",
+            quoted_sender or "",
+            quoted_body or "",
+            date_txt or "",
+        ]
+    )
+    return _Row(
+        ref=row.ref,
+        bounds=row.bounds,
+        sender=sender,
+        body=primary_body,
+        time=date_txt,
+        has_status=has_status,
+        kind=row_kind or None,
+        quoted_sender=quoted_sender,
+        quoted_body=quoted_body,
+        sig=sig,
+    )
 
 
 def _parse_rows(
@@ -149,61 +199,7 @@ def _parse_rows(
         if owner is not None:
             children_by_row[owner].append(node)
 
-    parsed: list[_Row] = []
-    for row, descendants in zip(row_nodes, children_by_row):
-        bubble_refs = [d.ref for d in descendants if d.id == ID_QUOTED_BUBBLE and d.ref is not None]
-        sender: str | None = None
-        body: str | None = None
-        sticker_desc: str | None = None
-        date_txt: str | None = None
-        has_status = False
-        quoted_sender: str | None = None
-        quoted_body: str | None = None
-
-        for d in descendants:
-            in_bubble = any(_is_descendant(d, b_ref, by_ref) for b_ref in bubble_refs)
-            if d.id == ID_NAME_IN_GROUP and not in_bubble and sender is None:
-                sender = _norm(d.text)
-            elif d.id == ID_MESSAGE_TEXT and not in_bubble and body is None:
-                body = _norm(d.text)
-            elif d.id == ID_STICKER_IMAGE and not in_bubble and sticker_desc is None:
-                sticker_desc = _norm(d.desc)
-            elif d.id == ID_DATE and not in_bubble and date_txt is None:
-                date_txt = _norm(d.text)
-            elif d.id == ID_STATUS and not in_bubble:
-                has_status = True
-            elif d.id == ID_QUOTED_TITLE and in_bubble and quoted_sender is None:
-                quoted_sender = _norm(d.text or d.desc)
-            elif d.id == ID_QUOTED_TEXT and in_bubble and quoted_body is None:
-                quoted_body = _norm(d.text or d.desc)
-
-        row_kind = row.id[len(ID_ROW_PREFIX) :] if (row.id and row.id.startswith(ID_ROW_PREFIX)) else ""
-        primary_body = body or sticker_desc
-        sig = "\x1f".join(
-            [
-                row_kind,
-                sender or "",
-                primary_body or "",
-                quoted_sender or "",
-                quoted_body or "",
-                date_txt or "",
-            ]
-        )
-        parsed.append(
-            _Row(
-                ref=row.ref,
-                bounds=row.bounds,
-                sender=sender,
-                body=primary_body,
-                time=date_txt,
-                has_status=has_status,
-                kind=row_kind or None,
-                quoted_sender=quoted_sender,
-                quoted_body=quoted_body,
-                sig=sig,
-            )
-        )
-    return parsed
+    return [_build_row(row, descendants, by_ref) for row, descendants in zip(row_nodes, children_by_row, strict=True)]
 
 
 def _resolve_senders(rows: list[_Row], is_group: bool, header_title: str | None) -> list[str | None]:
@@ -227,6 +223,22 @@ def _resolve_senders(rows: list[_Row], is_group: bool, header_title: str | None)
     return resolved
 
 
+def _classify_row_match(
+    row: _Row,
+    row_sender: str | None,
+    sender: str | None,
+    is_group: bool,
+    norm_header: str | None,
+) -> str | None:
+    if is_group:
+        if row.has_status:
+            return "other"
+        return "incoming" if (sender is not None and row_sender == sender) else None
+    if norm_header is not None and sender is not None:
+        return "other" if ((sender == norm_header and not row.has_status) or row.has_status) else None
+    return "other"
+
+
 def _find_unique_row(
     rows: list[_Row],
     reply_sender: str | None,
@@ -246,28 +258,19 @@ def _find_unique_row(
     matched_incoming: list[_Row] = []
     matched_other: list[_Row] = []
 
-    for row, row_sender in zip(rows, resolved_senders):
-        if row.body != snippet:
+    for row, row_sender in zip(rows, resolved_senders, strict=True):
+        if row.body != snippet or (target_time is not None and row.time != target_time):
             continue
-        if target_time is not None and row.time != target_time:
-            continue
-        if is_group:
-            if row.has_status:
-                matched_other.append(row)
-            elif sender is not None and row_sender == sender:
-                matched_incoming.append(row)
-        elif norm_header is not None and sender is not None:
-            if (sender == norm_header and not row.has_status) or row.has_status:
-                matched_other.append(row)
-        else:
+        bucket = _classify_row_match(row, row_sender, sender, is_group, norm_header)
+        if bucket == "incoming":
+            matched_incoming.append(row)
+        elif bucket == "other":
             matched_other.append(row)
 
     candidates = matched_incoming if (is_group and matched_incoming) else matched_other
     if not candidates:
         return "not_found", None
-    if len(candidates) == 1:
-        return "unique", candidates[0]
-    return "ambiguous", None
+    return ("unique", candidates[0]) if len(candidates) == 1 else ("ambiguous", None)
 
 
 def _matches_preview(exp_sender: str | None, exp_snippet: str | None, actual: dict[str, Any] | None) -> bool:
@@ -279,23 +282,17 @@ def _matches_preview(exp_sender: str | None, exp_snippet: str | None, actual: di
         return False
     if es != as_:
         return False
-    if eo is not None and eo != ao:
-        return False
-    return True
+    return eo is None or eo == ao
 
 
-def _parse_state(snap: sdk.Snapshot | None) -> _ChatState | None:
-    if snap is None or snap.package != PKG or not snap.nodes:
-        return None
-
-    nodes = snap.nodes
-    by_ref = {n.ref: n for n in nodes if n.ref is not None}
+def _find_state_anchors(
+    nodes: list[sdk.Node],
+) -> tuple[int | None, sdk.Node | None, int | None, sdk.Node | None]:
     header_ref: int | None = None
     list_node: sdk.Node | None = None
     coord_ref: int | None = None
     pfp_node: sdk.Node | None = None
     pfp_fallback: sdk.Node | None = None
-
     for n in nodes:
         if n.id == ID_HEADER_CONTAINER and header_ref is None:
             header_ref = n.ref
@@ -307,7 +304,14 @@ def _parse_state(snap: sdk.Snapshot | None) -> _ChatState | None:
             pfp_node = n
         elif n.id == ID_CONTACT_PHOTO_VIEW and pfp_fallback is None:
             pfp_fallback = n
+    return header_ref, list_node, coord_ref, pfp_node or pfp_fallback
 
+
+def _extract_header_info(
+    nodes: list[sdk.Node],
+    header_ref: int | None,
+    by_ref: dict[int, sdk.Node],
+) -> tuple[str | None, str | None]:
     header_title: str | None = None
     subtitle: str | None = None
     for n in nodes:
@@ -317,27 +321,41 @@ def _parse_state(snap: sdk.Snapshot | None) -> _ChatState | None:
             header_title = _take(n.text, MAX_TITLE_CHARS)
         elif n.id == ID_HEADER_STATUS and subtitle is None:
             subtitle = _take(n.text, MAX_TITLE_CHARS)
+    return header_title, subtitle
 
-    list_ref = list_node.ref if list_node is not None else None
-    row_nodes: list[sdk.Node] = []
-    if list_node is not None:
-        for n in nodes:
-            if not (n.id and n.id.startswith(ID_ROW_PREFIX)):
-                continue
-            if list_ref is not None and n.parent is not None:
-                if n.parent == list_ref:
-                    row_nodes.append(n)
-            elif list_ref is not None:
-                if _is_descendant(n, list_ref, by_ref):
-                    row_nodes.append(n)
-            elif n.depth == list_node.depth + 1:
-                row_nodes.append(n)
 
-    rows = _parse_rows(nodes, row_nodes, by_ref)
-    sub_is_list = subtitle is not None and "," in subtitle
-    is_group = any(r.sender is not None for r in rows) or sub_is_list
-    kind = "group" if is_group else ("dm" if (header_title is not None and list_node is not None) else None)
+def _collect_row_nodes(
+    nodes: list[sdk.Node],
+    list_node: sdk.Node | None,
+    by_ref: dict[int, sdk.Node],
+) -> list[sdk.Node]:
+    if list_node is None:
+        return []
+    list_ref = list_node.ref
+    out: list[sdk.Node] = []
+    for n in nodes:
+        if not (n.id and n.id.startswith(ID_ROW_PREFIX)):
+            continue
+        if list_ref is not None and n.parent is not None:
+            is_member = n.parent == list_ref
+        elif list_ref is not None:
+            is_member = _is_descendant(n, list_ref, by_ref)
+        else:
+            is_member = n.depth == list_node.depth + 1
+        if is_member:
+            out.append(n)
+    return out
 
+
+def _extract_reply_meta(
+    nodes: list[sdk.Node],
+    rows: list[_Row],
+    list_ref: int | None,
+    coord_ref: int | None,
+    by_ref: dict[int, sdk.Node],
+    is_group: bool,
+    header_title: str | None,
+) -> dict[str, str | None] | None:
     bubble_refs = [n.ref for n in nodes if n.id == ID_QUOTED_BUBBLE and n.ref is not None]
 
     def outside_list_and_bubbles(node: sdk.Node) -> bool:
@@ -346,29 +364,47 @@ def _parse_state(snap: sdk.Snapshot | None) -> _ChatState | None:
         return not any(_is_descendant(node, b_ref, by_ref) for b_ref in bubble_refs)
 
     cancel_node = next((n for n in nodes if n.id == ID_QUOTED_CANCEL and outside_list_and_bubbles(n)), None)
-    reply_meta: dict[str, str | None] | None = None
-    if cancel_node is not None:
-        preview_parent = cancel_node.parent if cancel_node.parent is not None else coord_ref
-        r_sender: str | None = None
-        r_snippet: str | None = None
-        for n in nodes:
-            if not outside_list_and_bubbles(n):
-                continue
-            if preview_parent is not None and n.parent is not None and n.parent != preview_parent:
-                continue
-            if n.id == ID_QUOTED_TITLE and r_sender is None:
-                r_sender = _take(n.text or n.desc, MAX_TITLE_CHARS)
-            elif n.id == ID_QUOTED_TEXT and r_snippet is None:
-                r_snippet = _take(n.text or n.desc, MAX_SNIPPET_CHARS)
-        if r_sender is not None or r_snippet is not None:
-            status, hit = _find_unique_row(rows, r_sender, r_snippet, None, kind == "group", header_title)
-            reply_meta = {
-                "sender": r_sender,
-                "snippet": r_snippet,
-                "time": hit.time if (status == "unique" and hit is not None and hit.time) else None,
-            }
+    if cancel_node is None:
+        return None
+    preview_parent = cancel_node.parent if cancel_node.parent is not None else coord_ref
+    r_sender: str | None = None
+    r_snippet: str | None = None
+    for n in nodes:
+        if not outside_list_and_bubbles(n):
+            continue
+        if preview_parent is not None and n.parent is not None and n.parent != preview_parent:
+            continue
+        if n.id == ID_QUOTED_TITLE and r_sender is None:
+            r_sender = _take(n.text or n.desc, MAX_TITLE_CHARS)
+        elif n.id == ID_QUOTED_TEXT and r_snippet is None:
+            r_snippet = _take(n.text or n.desc, MAX_SNIPPET_CHARS)
+    if r_sender is None and r_snippet is None:
+        return None
+    status, hit = _find_unique_row(rows, r_sender, r_snippet, None, is_group, header_title)
+    return {
+        "sender": r_sender,
+        "snippet": r_snippet,
+        "time": hit.time if (status == "unique" and hit is not None and hit.time) else None,
+    }
 
-    photo = pfp_node or pfp_fallback
+
+def _parse_state(snap: sdk.Snapshot | None) -> _ChatState | None:
+    if snap is None or snap.package != PKG or not snap.nodes:
+        return None
+
+    nodes = snap.nodes
+    by_ref = {n.ref: n for n in nodes if n.ref is not None}
+    header_ref, list_node, coord_ref, photo = _find_state_anchors(nodes)
+    header_title, subtitle = _extract_header_info(nodes, header_ref, by_ref)
+    row_nodes = _collect_row_nodes(nodes, list_node, by_ref)
+    rows = _parse_rows(nodes, row_nodes, by_ref)
+
+    sub_is_list = subtitle is not None and "," in subtitle
+    is_group = any(r.sender is not None for r in rows) or sub_is_list
+    kind = "group" if is_group else ("dm" if (header_title is not None and list_node is not None) else None)
+    list_ref = list_node.ref if list_node is not None else None
+    reply_meta = _extract_reply_meta(nodes, rows, list_ref, coord_ref, by_ref, kind == "group", header_title)
+
     photo_bounds = photo.bounds if (photo is not None and photo.bounds.is_valid()) else None
     chat = sdk.Chat(
         package=PKG,
@@ -392,9 +428,9 @@ def _parse_state(snap: sdk.Snapshot | None) -> _ChatState | None:
     )
 
 
-def _capture_state() -> _ChatState | None:
+async def _capture_state() -> _ChatState | None:
     try:
-        snap = sdk.snapshot(raw=False, tree=False)
+        snap = await sdk.snapshot(raw=False, tree=False)
     except SdkError:
         return None
     return _parse_state(snap)
@@ -432,7 +468,20 @@ def _content_sig(snap: sdk.Snapshot) -> str:
     nodes = snap.nodes or []
     list_idx = next((i for i, n in enumerate(nodes) if n.id == ID_LIST), -1)
     relevant = nodes[list_idx + 1 :] if list_idx >= 0 else nodes
-    return "|".join(f"{n.text or ''}:{n.bounds.top}:{n.bounds.bottom}" for n in relevant[:24])
+    parts: list[str] = []
+    for n in relevant:
+        if n.id == ID_INPUT_ENTRY:
+            break
+        if n.id and (n.id.startswith(ID_ROW_PREFIX) or n.text or n.desc):
+            parts.append(f"{n.id}:{n.text or n.desc or ''}:{n.bounds.top}:{n.bounds.bottom}")
+    return "|".join(parts)
+
+
+def _find_list_node(snap: sdk.Snapshot) -> sdk.Node | None:
+    return next(
+        (n for n in (snap.nodes or []) if n.id == ID_LIST and n.scrollable and n.ref is not None),
+        None,
+    )
 
 
 def _top_key(rows: list[_Row]) -> str | None:
@@ -451,7 +500,7 @@ def _rows_to_messages(
     target_chat = chat or state.chat
     resolved_senders = _resolve_senders(state.rows, state.chat.kind == "group", state.chat.key)
     out: list[sdk.Message] = []
-    for row, sender in zip(reversed(state.rows), reversed(resolved_senders)):
+    for row, sender in zip(reversed(state.rows), reversed(resolved_senders), strict=True):
         body = row.body or ""
         quoted: sdk.Message | None = None
         if row.quoted_body or row.quoted_sender:
@@ -481,311 +530,327 @@ def _rows_to_messages(
     return out
 
 
+async def _find_send_node() -> sdk.Node | None:
+    try:
+        snap = await sdk.snapshot(raw=False, tree=False, max_nodes=1500)
+    except SdkError:
+        return None
+    if snap.package != PKG or not snap.nodes:
+        return None
+    return next(
+        (n for n in snap.nodes if n.id == ID_SEND and n.visible and n.clickable and n.enabled and not n.password),
+        None,
+    )
+
+
+async def extract_context(snap_json: str | None = None) -> dict[str, Any] | None:
+    """Host hook: extract chat fingerprint, photo bounds, and reply preview.
+
+    Reuses `snap_json` when Kotlin already captured the screen snapshot for this command.
+    """
+    if snap_json:
+        parsed = _as_dict(snap_json)
+        state = _parse_state(sdk.screen.parse_snapshot(parsed)) if parsed is not None else None
+    else:
+        state = await _capture_state()
+    if state is None:
+        return None
+    reply_json = json.dumps(state.reply_meta, ensure_ascii=False) if state.reply_meta is not None else None
+    photo_bounds = state.chat.photo_bounds
+    return {
+        "structured": state.chat.structured,
+        "key": state.chat.key,
+        "kind": state.chat.kind,
+        "subtitle": state.chat.subtitle,
+        "subtitle_is_list": state.chat.subtitle_is_list,
+        "tail_items": state.tail_items,
+        "region_bounds": photo_bounds.to_dict() if photo_bounds is not None else None,
+        "input_view_id": state.input_view_id,
+        "reply_json": reply_json,
+    }
+
+
+async def confirm_send(
+    trigger: str,
+    text: str,
+    chat_label: str,
+    reply: dict[str, Any] | str | None = None,
+) -> str:
+    """Host hook: delegate WhatsApp confirmation prompt to shared `default_confirm_send`."""
+    return await sdk.dialog.default_confirm_send(
+        trigger,
+        text,
+        chat_label,
+        reply,
+        default_subtitle="WhatsApp",
+        timeout_ms=60_000,
+    )
+
+
+async def before_send() -> dict[str, Any] | None:
+    """Host hook: capture pre-write action button state (e.g. Mic vs Send) before Kotlin writes text."""
+    node = await _find_send_node()
+    if node is None:
+        return None
+    return {"view_id": node.id, "desc": node.desc, "bounds": node.bounds.to_dict()}
+
+
+async def click_send(
+    session_id: str,
+    module_id: str,
+    expected_text: str,
+    pre_state: dict[str, Any] | str | None = None,
+) -> str:
+    """Host hook: wait for Mic -> Send transition and commit click through HostBridge.ctxCommitSend."""
+    pre_hint = _as_dict(pre_state)
+    start_ms = time.monotonic() * 1000.0
+    unchanged_deadline = start_ms + SEND_UNCHANGED_SETTLE_MS
+    wait_deadline = start_ms + SEND_WAIT_MS
+    first_attempt = True
+    last_reason = "no_send_button"
+    scope = _state.get_scope()
+
+    while True:
+        try:
+            await sdk.sleep_ms(SEND_INITIAL_DELAY_MS if first_attempt else SEND_POLL_MS)
+        except ServicePaused:
+            return "paused"
+        first_attempt = False
+
+        node = await _find_send_node()
+        if node is None or node.ref is None:
+            last_reason = "no_send_button"
+        else:
+            now_ms = time.monotonic() * 1000.0
+            unchanged_from_empty = (
+                bool(expected_text)
+                and pre_hint is not None
+                and pre_hint.get("desc") is not None
+                and node.id == pre_hint.get("view_id")
+                and node.desc == pre_hint.get("desc")
+                and now_ms < unchanged_deadline
+            )
+            if unchanged_from_empty:
+                last_reason = "send_button_unchanged"
+            else:
+                try:
+                    await _state.invoke(
+                        "ctxCommitSend",
+                        scope.owner_id,
+                        module_id,
+                        session_id,
+                        int(node.ref),
+                        expected_text,
+                        action="click_send",
+                    )
+                    return "sent"
+                except SdkError as exc:
+                    if exc.code in (
+                        "paused",
+                        "app_not_allowed",
+                        "send_not_enabled",
+                        "context_mismatch",
+                        "input_changed",
+                        "service_disconnected",
+                    ):
+                        return exc.reason or exc.code
+                    last_reason = exc.reason or exc.code
+
+        if (time.monotonic() * 1000.0) >= wait_deadline:
+            return last_reason
+
+
+async def _try_swipe_reply(
+    matched_row: _Row,
+    list_node: sdk.Node | None,
+    ok_key: str | None,
+    r_sender: str | None,
+    r_snippet: str | None,
+) -> str | None:
+    swipe = _compute_swipe(
+        matched_row.bounds,
+        list_node.bounds if list_node is not None else None,
+    )
+    if swipe is None:
+        return None
+    try:
+        swiped = await sdk.gesture(swipe, duration_ms=SWIPE_DURATION_MS)
+    except SdkError:
+        return "warn:attach_failed"
+    if not swiped:
+        return "warn:attach_failed"
+    await sdk.sleep_ms(VERIFY_DELAY_MS)
+    verify = await _capture_state()
+    if not _same_chat(ok_key, verify):
+        return "context_lost"
+    if verify and _matches_preview(r_sender, r_snippet, verify.reply_meta):
+        return "attached"
+    return "warn:attach_failed"
+
+
+async def _scroll_backward_and_wait(
+    state: _ChatState,
+    ok_key: str | None,
+    prev_top: str | None,
+    elapsed_ms: int,
+    budget: int,
+) -> tuple[str | None, _ChatState | None, int, str | None]:
+    list_node = state.list_node
+    if (
+        list_node is None
+        or not list_node.scrollable
+        or list_node.ref is None
+        or not list_node.has_action(sdk.ACTIONS.SCROLL_BACKWARD)
+    ):
+        return "warn:not_found", None, elapsed_ms, None
+    try:
+        scrolled = await list_node.scroll("backward")
+    except SdkError:
+        return "warn:not_found", None, elapsed_ms, None
+    if not scrolled:
+        return "warn:not_found", None, elapsed_ms, None
+
+    new_top = None
+    cur_state: _ChatState | None = state
+    for _ in range(2):
+        await sdk.sleep_ms(SCROLL_SETTLE_MS)
+        elapsed_ms += SCROLL_SETTLE_MS
+        cur_state = await _capture_state()
+        if not _same_chat(ok_key, cur_state):
+            return "context_lost", None, elapsed_ms, None
+        new_top = _top_key(cur_state.rows)
+        if (new_top is not None and new_top != prev_top) or elapsed_ms >= budget:
+            break
+    if new_top is None or new_top == prev_top:
+        return "warn:not_found", None, elapsed_ms, None
+    return None, cur_state, elapsed_ms, new_top
+
+
+async def _check_insert_step(
+    state: _ChatState | None,
+    ok_key: str | None,
+    ok_kind: str | None,
+    r_sender: str | None,
+    r_snippet: str | None,
+    r_time: str | None,
+) -> str | None:
+    if not _same_chat(ok_key, state):
+        return "context_lost"
+    if state.reply_meta is not None:
+        return "already_attached" if _matches_preview(r_sender, r_snippet, state.reply_meta) else "warn:conflict"
+    if not r_snippet:
+        return "warn:no_snippet"
+    status, matched_row = _find_unique_row(state.rows, r_sender, r_snippet, r_time, ok_kind == "group", ok_key)
+    if status == "ambiguous":
+        return "warn:ambiguous"
+    if status == "unique" and matched_row is not None:
+        return await _try_swipe_reply(matched_row, state.list_node, ok_key, r_sender, r_snippet)
+    return None
+
+
+async def before_insert(
+    origin_key: str,
+    origin_kind: str,
+    reply: dict[str, Any] | str | None,
+    budget_ms: int = 2500,
+) -> str:
+    """Host hook: scroll to and swipe-to-reply to the target message before inserting."""
+    reply_obj = _as_dict(reply)
+    if reply_obj is None:
+        return "attached"
+
+    r_sender = _norm(reply_obj.get("sender"))
+    r_snippet = _norm(reply_obj.get("snippet"))
+    r_time = _norm(reply_obj.get("time"))
+    ok_key = _norm(origin_key)
+    ok_kind = _norm(origin_kind)
+    budget = max(0, min(MAX_SCROLL_BUDGET_MS, int(budget_ms)))
+
+    state = await _capture_state()
+    elapsed_ms = 0
+    scrolls = 0
+    prev_top = _top_key(state.rows) if state is not None else None
+
+    while True:
+        outcome = await _check_insert_step(state, ok_key, ok_kind, r_sender, r_snippet, r_time)
+        if outcome is not None:
+            return outcome
+        if state is None or scrolls >= MAX_SCROLL_STEPS or elapsed_ms >= budget:
+            return "warn:not_found"
+        err, next_state, elapsed_ms, new_top = await _scroll_backward_and_wait(
+            state, ok_key, prev_top, elapsed_ms, budget
+        )
+        if err is not None or next_state is None:
+            return err or "warn:not_found"
+        scrolls += 1
+        state = next_state
+        prev_top = new_top
+
+
+def _msg_matches(msg: sdk.Message, query: str | None, pattern: re.Pattern[str] | None) -> bool:
+    if not query:
+        return True
+    return bool(pattern.search(msg.text)) if pattern is not None else query in msg.text
+
+
 class WhatsAppContext(sdk.Context):
     """WhatsApp-specific Context subclass with direct single-hop reads & scrolling."""
 
-    @staticmethod
-    def extract_context() -> dict[str, Any] | None:
-        state = _capture_state()
-        if state is None:
-            return None
-        reply_json = json.dumps(state.reply_meta, ensure_ascii=False) if state.reply_meta is not None else None
-        photo_bounds = state.chat.photo_bounds
-        return {
-            "structured": state.chat.structured,
-            "key": state.chat.key,
-            "kind": state.chat.kind,
-            "subtitle": state.chat.subtitle,
-            "subtitle_is_list": state.chat.subtitle_is_list,
-            "tail_items": state.tail_items,
-            "region_bounds": photo_bounds.to_dict() if photo_bounds is not None else None,
-            "input_view_id": state.input_view_id,
-            "reply_json": reply_json,
-            "reply_key": reply_json,
-        }
-
-    @staticmethod
-    def _find_send_node() -> sdk.Node | None:
-        try:
-            snap = sdk.snapshot(raw=False, tree=False, max_nodes=1500)
-        except SdkError:
-            return None
-        if snap.package != PKG or not snap.nodes:
-            return None
-        for n in snap.nodes:
-            if n.id == ID_SEND and n.visible and n.clickable and n.enabled and not n.password:
-                return n
-        return None
-
-    @staticmethod
-    def confirm_send(
-        trigger: str,
-        text: str,
-        chat_label: str,
-        reply: dict[str, Any] | str | None = None,
-    ) -> str:
-        """Show WhatsApp-formatted send confirmation via Kotlin's generic PromptOverlay."""
-        details = None
-        if isinstance(reply, str) and reply:
-            try:
-                reply_obj = json.loads(reply)
-            except Exception:
-                reply_obj = None
-        else:
-            reply_obj = reply if isinstance(reply, dict) else None
-        if isinstance(reply_obj, dict):
-            snippet = _norm(reply_obj.get("snippet") or reply_obj.get("text"))
-            sender = _norm(reply_obj.get("sender") or reply_obj.get("from_user"))
-            if snippet:
-                details = f"Replying to {sender}: {snippet[:120]}" if sender else f"Replying to: {snippet[:120]}"
-
-        raw = sdk.show_dialog(
-            title=trigger,
-            subtitle=chat_label or "WhatsApp",
-            body=text,
-            details=details,
-            via="ime",
-            editable=False,
-            timeout_ms=60_000,
-            buttons=[
-                sdk.DialogButton("Reject", id="reject"),
-                sdk.DialogButton("Insert", id="insert"),
-                sdk.DialogButton("Send", id="allow", primary=True),
-            ],
-        )
-        from sdk.dialog import parse_confirm_choice
-
-        return parse_confirm_choice(raw, text)
-
-    @staticmethod
-    def before_send() -> dict[str, Any] | None:
-        """Capture pre-write action button state (e.g. Mic vs Send) before Kotlin writes text."""
-        node = WhatsAppContext._find_send_node()
-        if node is None:
-            return None
-        return {"view_id": node.id, "desc": node.desc, "bounds": node.bounds.to_dict()}
-
-    @staticmethod
-    def click_send(
-        session_id: str,
-        module_id: str,
-        expected_text: str,
-        pre_state: dict[str, Any] | str | None = None,
-    ) -> str:
-        """Wait for WhatsApp's Mic -> Send transition and commit click through HostBridge.ctxCommitSend."""
-        if isinstance(pre_state, str):
-            try:
-                pre_hint = json.loads(pre_state) if pre_state else None
-            except Exception:
-                pre_hint = None
-        else:
-            pre_hint = pre_state if isinstance(pre_state, dict) else None
-
-        start_ms = time.monotonic() * 1000.0
-        unchanged_deadline = start_ms + SEND_UNCHANGED_SETTLE_MS
-        wait_deadline = start_ms + SEND_WAIT_MS
-        first_attempt = True
-        last_reason = "no_send_button"
-        scope = _state.get_scope()
-
-        while True:
-            try:
-                sdk.sleep_ms(SEND_INITIAL_DELAY_MS if first_attempt else SEND_POLL_MS)
-            except ServicePaused:
-                return "paused"
-            first_attempt = False
-
-            node = WhatsAppContext._find_send_node()
-            if node is None or node.ref is None:
-                last_reason = "no_send_button"
-            else:
-                now_ms = time.monotonic() * 1000.0
-                unchanged_from_empty = (
-                    bool(expected_text)
-                    and pre_hint is not None
-                    and pre_hint.get("desc") is not None
-                    and node.id == pre_hint.get("view_id")
-                    and node.desc == pre_hint.get("desc")
-                    and now_ms < unchanged_deadline
-                )
-                if unchanged_from_empty:
-                    last_reason = "send_button_unchanged"
-                else:
-                    try:
-                        _state.invoke(
-                            "ctxCommitSend",
-                            scope.owner_id,
-                            module_id,
-                            session_id,
-                            int(node.ref),
-                            expected_text,
-                            action="click_send",
-                        )
-                        return "sent"
-                    except SdkError as exc:
-                        if exc.code in (
-                            "paused",
-                            "app_not_allowed",
-                            "send_not_enabled",
-                            "context_mismatch",
-                            "input_changed",
-                            "service_disconnected",
-                        ):
-                            return exc.reason or exc.code
-                        last_reason = exc.reason or exc.code
-
-            if (time.monotonic() * 1000.0) >= wait_deadline:
-                return last_reason
-
-    @staticmethod
-    def before_insert(
-        origin_key: str,
-        origin_kind: str,
-        origin_subtitle: str,
-        origin_sub_is_list: bool | str,
-        reply: dict[str, Any] | str | None,
-        budget_ms: int | str = 2500,
-    ) -> str:
-        if isinstance(reply, str):
-            try:
-                reply_obj = json.loads(reply) if reply else None
-            except Exception:
-                return "attached"
-        else:
-            reply_obj = reply
-        if not isinstance(reply_obj, dict):
-            return "attached"
-
-        r_sender = _norm(reply_obj.get("sender"))
-        r_snippet = _norm(reply_obj.get("snippet"))
-        r_time = _norm(reply_obj.get("time"))
-        ok_key = _norm(origin_key)
-        ok_kind = _norm(origin_kind)
-        try:
-            budget = int(budget_ms)
-        except (TypeError, ValueError):
-            budget = 2500
-        budget = max(0, min(MAX_SCROLL_BUDGET_MS, budget))
-
-        state = _capture_state()
-        if not _same_chat(ok_key, state):
-            return "context_lost"
-        if state.reply_meta is not None:
-            return "already_attached" if _matches_preview(r_sender, r_snippet, state.reply_meta) else "warn:conflict"
-        if not r_snippet:
-            return "warn:no_snippet"
-
-        elapsed_ms = 0
-        scrolls = 0
-        prev_top = _top_key(state.rows)
-
-        while True:
-            if not _same_chat(ok_key, state):
-                return "context_lost"
-            if state.reply_meta is not None:
-                return (
-                    "already_attached" if _matches_preview(r_sender, r_snippet, state.reply_meta) else "warn:conflict"
-                )
-
-            status, matched_row = _find_unique_row(state.rows, r_sender, r_snippet, r_time, ok_kind == "group", ok_key)
-            if status == "ambiguous":
-                return "warn:ambiguous"
-            if status == "unique" and matched_row is not None:
-                swipe = _compute_swipe(
-                    matched_row.bounds,
-                    state.list_node.bounds if state.list_node is not None else None,
-                )
-                if swipe is not None:
-                    try:
-                        swiped = sdk.gesture(swipe, duration_ms=SWIPE_DURATION_MS)
-                    except SdkError:
-                        return "warn:attach_failed"
-                    if not swiped:
-                        return "warn:attach_failed"
-                    sdk.sleep_ms(VERIFY_DELAY_MS)
-                    verify = _capture_state()
-                    if not _same_chat(ok_key, verify):
-                        return "context_lost"
-                    if verify and _matches_preview(r_sender, r_snippet, verify.reply_meta):
-                        return "attached"
-                    return "warn:attach_failed"
-
-            if scrolls >= MAX_SCROLL_STEPS or elapsed_ms >= budget:
-                return "warn:not_found"
-            list_node = state.list_node
-            if (
-                list_node is None
-                or not list_node.scrollable
-                or list_node.ref is None
-                or not list_node.has_action(sdk.ACTIONS.SCROLL_BACKWARD)
-            ):
-                return "warn:not_found"
-            try:
-                scrolled = list_node.scroll("backward")
-            except SdkError:
-                return "warn:not_found"
-            if not scrolled:
-                return "warn:not_found"
-
-            scrolls += 1
-            sdk.sleep_ms(SCROLL_SETTLE_MS)
-            elapsed_ms += SCROLL_SETTLE_MS
-            state = _capture_state()
-            if not _same_chat(ok_key, state):
-                return "context_lost"
-
-            new_top = _top_key(state.rows)
-            if new_top is None or new_top == prev_top:
-                if elapsed_ms < budget:
-                    sdk.sleep_ms(SCROLL_SETTLE_MS)
-                    elapsed_ms += SCROLL_SETTLE_MS
-                    state = _capture_state()
-                    if not _same_chat(ok_key, state):
-                        return "context_lost"
-                    new_top = _top_key(state.rows)
-            if new_top is None or new_top == prev_top:
-                return "warn:not_found"
-            prev_top = new_top
-
-    def read_messages(self, snap: sdk.Snapshot | None = None) -> list[sdk.Message]:
-        current = snap if snap is not None else self.snapshot(raw=False, tree=False, include_ref=True)
+    async def read_messages(self, snap: sdk.Snapshot | None = None) -> list[sdk.Message]:
+        current = snap if snap is not None else await self.snapshot(raw=False, tree=False, include_ref=True)
         state = _parse_state(current)
         if state is None:
             return []
         return _rows_to_messages(state, chat=self.chat, ctx=self)
 
-    def scroll(self, steps: int = 3, direction: str = "backward") -> Iterator[sdk.Snapshot]:
+    async def _try_scroll_list(self, prev_snap: sdk.Snapshot, norm_dir: str) -> bool:
+        list_node = _find_list_node(prev_snap)
+        if list_node is not None and await list_node.scroll(norm_dir):
+            return True
+        # Re-snapshot once in case caller code cleared ScreenBridge's ref bucket.
+        fresh = await self.snapshot(raw=False, tree=False, include_ref=True)
+        fresh_list = _find_list_node(fresh)
+        return fresh_list is not None and await fresh_list.scroll(norm_dir)
+
+    async def scroll(self, steps: int = 3, direction: str = "backward") -> AsyncIterator[sdk.Snapshot]:
         infinite = steps == -1
         max_steps = None if infinite else max(1, int(steps))
         norm_dir = "forward" if direction in ("forward", "down", "next") else "backward"
         prev_snap: sdk.Snapshot | None = None
+        prev_sig = ""
         step = 0
 
         while max_steps is None or step < max_steps:
-            if self.paused or self.context_changed:
+            if self.paused or await self.is_context_changed():
                 return
             step += 1
             if prev_snap is None:
-                prev_snap = self.snapshot(raw=False, tree=False, include_ref=True)
+                prev_snap = await self.snapshot(raw=False, tree=False, include_ref=True)
+                prev_sig = _content_sig(prev_snap)
                 yield prev_snap
                 continue
 
-            list_node = next(
-                (n for n in (prev_snap.nodes or []) if n.id == ID_LIST and n.scrollable and n.ref is not None),
-                None,
-            )
-            if list_node is None or not list_node.scroll(norm_dir):
+            if not await self._try_scroll_list(prev_snap, norm_dir):
                 return
-            sdk.sleep_ms(SCROLL_SETTLE_MS)
-            if self.paused or self.context_changed:
-                return
-            next_snap = self.snapshot(raw=False, tree=False, include_ref=True)
-            if _content_sig(next_snap) == _content_sig(prev_snap):
+            next_snap: sdk.Snapshot | None = None
+            next_sig = prev_sig
+            for _ in range(SCROLL_SETTLE_RETRIES):
+                await sdk.sleep_ms(SCROLL_SETTLE_MS)
+                if self.paused or await self.is_context_changed():
+                    return
+                candidate = await self.snapshot(raw=False, tree=False, include_ref=True)
+                cand_sig = _content_sig(candidate)
+                if cand_sig != prev_sig:
+                    next_snap = candidate
+                    next_sig = cand_sig
+                    break
+            if next_snap is None:
                 return
             prev_snap = next_snap
+            prev_sig = next_sig
             yield next_snap
 
-    def find_messages(
+    async def find_messages(
         self,
         query: str | None = None,
         *,
@@ -794,37 +859,27 @@ class WhatsAppContext(sdk.Context):
         scroll: bool = True,
         regex: bool = False,
         budget_ms: int | None = None,
-    ) -> Iterator[sdk.Message]:
+    ) -> AsyncIterator[sdk.Message]:
         pattern = re.compile(query) if (regex and query) else None
         max_matches = limit if (isinstance(limit, int) and limit > 0) else None
         max_scanned = None if search_limit == -1 else max(0, int(search_limit))
         deadline = (time.monotonic() + budget_ms / 1000.0) if (budget_ms and budget_ms > 0) else None
 
-        def matches(msg: sdk.Message) -> bool:
-            if not query:
-                return True
-            return bool(pattern.search(msg.text)) if pattern is not None else (query in msg.text)
-
         seen: set[str] = set()
         scanned = 0
         matched = 0
-        pages: Iterator[sdk.Snapshot] = (
-            self.scroll(steps=-1, direction="backward")
-            if scroll
-            else iter((self.snapshot(raw=False, tree=False, include_ref=True),))
-        )
 
-        for snap in pages:
-            if max_matches is not None and matched >= max_matches:
-                return
-            if max_scanned is not None and scanned >= max_scanned:
-                return
-            if self.paused or self.context_changed:
-                return
-            if deadline is not None and time.monotonic() >= deadline:
+        async for snap in self._search_pages(scroll):
+            if (
+                (max_matches is not None and matched >= max_matches)
+                or (max_scanned is not None and scanned >= max_scanned)
+                or (deadline is not None and time.monotonic() >= deadline)
+                or self.paused
+                or await self.is_context_changed()
+            ):
                 return
 
-            for msg in self.read_messages(snap):
+            for msg in await self.read_messages(snap):
                 if max_scanned is not None and scanned >= max_scanned:
                     return
                 sig = msg.sig or f"{msg.sender or ''}\x1f{msg.text}\x1f{msg.time or ''}"
@@ -832,7 +887,7 @@ class WhatsAppContext(sdk.Context):
                     continue
                 seen.add(sig)
                 scanned += 1
-                if not matches(msg):
+                if not _msg_matches(msg, query, pattern):
                     continue
                 matched += 1
                 msg.index = matched
@@ -840,7 +895,14 @@ class WhatsAppContext(sdk.Context):
                 if max_matches is not None and matched >= max_matches:
                     return
 
-    def reply_to(
+    async def _search_pages(self, scroll: bool) -> AsyncIterator[sdk.Snapshot]:
+        if scroll:
+            async for snap in self.scroll(steps=-1, direction="backward"):
+                yield snap
+        else:
+            yield await self.snapshot(raw=False, tree=False, include_ref=True)
+
+    async def reply_to(
         self,
         message: sdk.Message,
         text: str,
@@ -852,7 +914,7 @@ class WhatsAppContext(sdk.Context):
             raise ActionFailed(action="reply", cmd=self.cmd, chat=self.chat, reason="invalid_reply")
         # Delegates through HostBridge.ctxSend so Pause, Allowlist, STRONG chat match,
         # optional confirmation dialog, and before_insert() swipe-to-reply are enforced in Kotlin.
-        return self.send(text, clear_input=clear_input, mark_done=mark_done, reply=message, confirm=confirm)
+        return await self.send(text, clear_input=clear_input, mark_done=mark_done, reply=message, confirm=confirm)
 
 
 CONTEXT_CLASS = WhatsAppContext

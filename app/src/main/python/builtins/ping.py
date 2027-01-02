@@ -12,5 +12,5 @@ s = sdk.app.session("*")
 
 
 @s.cmd("ping", match="end")
-def ping(ctx):
-    ctx.insert("pong! 👋")
+async def ping(ctx):
+    await ctx.insert("pong! 👋")

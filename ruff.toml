@@ -1,0 +1,25 @@
+line-length = 120
+target-version = "py313"
+
+[format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+
+[lint]
+extend-select = ["B", "E", "F", "I", "UP", "N", "C90"]
+ignore = ["E501"]
+
+[lint.isort]
+relative-imports-order = "closest-to-furthest"
+
+[lint.per-file-ignores]
+# Module metadata headers (ID, NAME, COMMANDS, ...) intentionally precede imports.
+"app/src/main/python/builtins/*.py" = ["E402"]
+# Public SDK exception class names are part of the stable documented API.
+"app/src/main/python/sdk/errors.py" = ["N818"]
+# .py built-in intentionally executes user-supplied Python snippets.
+"app/src/main/python/builtins/exec_py.py" = ["S102"]
+# RPC convenience wrappers match HostBridge Kotlin method names.
+"app/src/main/python/rei_rpc.py" = ["N802"]

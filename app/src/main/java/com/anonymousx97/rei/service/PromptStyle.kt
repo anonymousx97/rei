@@ -311,6 +311,18 @@ internal object PromptStyle {
         }
     }
 
+    /** Prefers a dedicated narrower pane window (e.g. `[1024..2560]` on two-pane tablets) over a partial composer span. */
+    fun pickDockedTargetBounds(
+        input: SnapshotBounds?,
+        window: SnapshotBounds?,
+        hostWidthPx: Int
+    ): SnapshotBounds? {
+        if (window != null && (window.right - window.left) < hostWidthPx * FULLSCREEN_WIDTH_RATIO) {
+            return window
+        }
+        return input ?: window
+    }
+
     /**
      * Parses an optional raw screen dump embedded in `specJson` under `"dump"` (either a JSON
      * array of nodes, a `{"nodes":[...]}` object, or a JSON string of either). Reads strictly

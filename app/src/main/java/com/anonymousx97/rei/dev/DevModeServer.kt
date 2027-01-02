@@ -7,14 +7,13 @@ import com.anonymousx97.rei.backgroundThreadFactory
 import com.anonymousx97.rei.manager.LogBuffer
 import com.anonymousx97.rei.module.ModuleInstallResult
 import com.anonymousx97.rei.module.ModuleLimits
+import com.anonymousx97.rei.py.JsonLineIo
 import com.anonymousx97.rei.service.GestureSpec
 import com.anonymousx97.rei.service.parseActionArgsObject
 import com.anonymousx97.rei.service.parseGestureStrokes
 import org.json.JSONObject
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.Closeable
-import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -238,12 +237,11 @@ internal class DevModeServer(
                 val output = s.getOutputStream()
                 var requests = 0
                 while (running && requests < MAX_REQUESTS_PER_CLIENT) {
-                    val line = readBoundedLine(input, MAX_LINE_BYTES) ?: break
+                    val line = JsonLineIo.readBoundedLine(input, MAX_LINE_BYTES) ?: break
                     if (line.isBlank()) continue
                     requests++
                     val (response, closeAfter) = processLine(line)
-                    output.write((response.toString() + "\n").toByteArray(Charsets.UTF_8))
-                    output.flush()
+                    JsonLineIo.writeJsonLine(output, s, response.toString())
                     if (closeAfter) break
                 }
             } catch (_: Exception) {
@@ -362,23 +360,6 @@ internal class DevModeServer(
                 JSONObject().put("ok", ok)
             }
             else -> errorJson("unknown_action_type")
-        }
-    }
-
-    private fun readBoundedLine(input: InputStream, maxBytes: Int): String? {
-        val out = ByteArrayOutputStream()
-        while (true) {
-            val b = input.read()
-            if (b == -1) {
-                return if (out.size() == 0) null else out.toString(Charsets.UTF_8.name())
-            }
-            if (b == '\n'.code) {
-                return out.toString(Charsets.UTF_8.name()).trimEnd('\r')
-            }
-            if (out.size() >= maxBytes) {
-                return null
-            }
-            out.write(b)
         }
     }
 

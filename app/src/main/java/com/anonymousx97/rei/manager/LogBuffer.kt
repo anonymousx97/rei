@@ -1,62 +1,86 @@
 package com.anonymousx97.rei.manager
 
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
+import java.util.IdentityHashMap
 import java.util.Locale
 
 /**
- * Process-local 500-line RAM ring buffer for diagnostic metadata (never user text,
+ * Process-local RAM ring buffer for diagnostic metadata (never user text,
  * transcripts, keys, screenshots, or tokens).
+ *
+ * Always captures verbose diagnostics and full exception traces in RAM so the Console
+ * can toggle Verbose on/off retroactively without reproducing a failure.
  */
 object LogBuffer {
+    const val PREF_VERBOSE = "log_verbose"
     const val MAX_LINES = 500
-    private const val MAX_STACK_FRAMES = 12
+    const val MAX_VERBOSE_LINES = 2_000
+
+    private data class LogEntry(val text: String, val verbose: Boolean)
 
     private val lock = Any()
-    private val lines = ArrayDeque<String>(MAX_LINES)
+    private val entries = ArrayDeque<LogEntry>(MAX_LINES + 128)
     private val timestampFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private var normalCount = 0
+    private var verboseCount = 0
     private var totalChars = 0L
     private var mutationVersion = 0L
 
     fun log(tag: String, message: String) {
         synchronized(lock) {
-            appendLocked("${timestampFormat.format(Date())} [$tag] $message")
+            appendLocked("${timestampFormat.format(Date())} [$tag] $message", verbose = false)
+        }
+    }
+
+    fun logVerbose(tag: String, message: String) {
+        synchronized(lock) {
+            appendLocked("${timestampFormat.format(Date())} [$tag] $message", verbose = true)
+        }
+    }
+
+    fun logTrace(tag: String, trace: String) {
+        if (trace.isBlank()) return
+        val lines = trace.trimEnd('\r', '\n').split('\n')
+        synchronized(lock) {
+            appendLocked("${timestampFormat.format(Date())} [$tag] --- trace ---", verbose = true)
+            for (line in lines) {
+                appendLocked(line.trimEnd('\r'), verbose = true)
+            }
         }
     }
 
     fun logError(tag: String, message: String, error: Throwable) {
         synchronized(lock) {
             val header = "${timestampFormat.format(Date())} [$tag] ERROR $message: ${error.javaClass.name}: ${error.message.orEmpty()}"
-            appendLocked(header)
-            val frames = error.stackTrace
-            val count = minOf(frames.size, MAX_STACK_FRAMES)
-            for (i in 0 until count) {
-                appendLocked("    at ${frames[i]}")
-            }
-            if (frames.size > count) {
-                appendLocked("    ... ${frames.size - count} more")
-            }
-            var cause = error.cause
-            var depth = 0
-            while (cause != null && depth < 3) {
-                appendLocked("  Caused by: ${cause.javaClass.name}: ${cause.message.orEmpty()}")
-                val causeFrames = cause.stackTrace
-                val causeCount = minOf(causeFrames.size, 6)
-                for (i in 0 until causeCount) {
-                    appendLocked("    at ${causeFrames[i]}")
+            appendLocked(header, verbose = false)
+            val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+            var current: Throwable? = error
+            var first = true
+            while (current != null && seen.add(current)) {
+                if (!first) {
+                    appendLocked("  Caused by: ${current.javaClass.name}: ${current.message.orEmpty()}", verbose = true)
                 }
-                cause = cause.cause
-                depth++
+                for (frame in current.stackTrace) {
+                    appendLocked("    at $frame", verbose = true)
+                }
+                current = current.cause
+                first = false
             }
         }
     }
 
-    fun dump(): String = synchronized(lock) {
-        lines.joinToString("\n")
+    fun dump(includeVerbose: Boolean = true): String = synchronized(lock) {
+        if (includeVerbose) {
+            entries.joinToString("\n") { it.text }
+        } else {
+            entries.asSequence().filter { !it.verbose }.joinToString("\n") { it.text }
+        }
     }
 
-    fun size(): Int = synchronized(lock) {
-        lines.size
+    fun size(includeVerbose: Boolean = true): Int = synchronized(lock) {
+        if (includeVerbose) entries.size else normalCount
     }
 
     fun estimatedBytes(): Long = synchronized(lock) {
@@ -68,18 +92,36 @@ object LogBuffer {
     }
 
     fun clear() = synchronized(lock) {
-        lines.clear()
+        entries.clear()
+        normalCount = 0
+        verboseCount = 0
         totalChars = 0L
         mutationVersion++
     }
 
-    private fun appendLocked(line: String) {
-        if (lines.size >= MAX_LINES) {
-            val removed = lines.removeFirst()
-            totalChars = (totalChars - removed.length).coerceAtLeast(0L)
+    private fun appendLocked(line: String, verbose: Boolean) {
+        if (verbose) {
+            if (verboseCount >= MAX_VERBOSE_LINES) evictOldestLocked(targetVerbose = true)
+            verboseCount++
+        } else {
+            if (normalCount >= MAX_LINES) evictOldestLocked(targetVerbose = false)
+            normalCount++
         }
-        lines.addLast(line)
+        entries.addLast(LogEntry(line, verbose))
         totalChars += line.length
         mutationVersion++
+    }
+
+    private fun evictOldestLocked(targetVerbose: Boolean) {
+        val iter = entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.verbose == targetVerbose) {
+                iter.remove()
+                totalChars = (totalChars - entry.text.length).coerceAtLeast(0L)
+                if (targetVerbose) verboseCount-- else normalCount--
+                return
+            }
+        }
     }
 }

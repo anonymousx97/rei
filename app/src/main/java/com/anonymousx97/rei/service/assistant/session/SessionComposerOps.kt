@@ -163,7 +163,7 @@ internal class SessionComposerOps(
                 ctx.editor.recycleIfUnowned(target)
             }
         }
-        if (ok) ctx.statsManager.recordUsage(session.trigger)
+        if (ok) ctx.statsManager.recordUsage(session.commandName)
         else LogBuffer.log("Ctx", "set_text failed mod=$moduleId reason=$err")
         ok to err
     }
@@ -192,7 +192,7 @@ internal class SessionComposerOps(
                 live?.expectedInputText = pasted
                 live?.consumedSpan?.set(true)
                 ctx.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                ctx.statsManager.recordUsage(session.trigger)
+                ctx.statsManager.recordUsage(session.commandName)
                 return@withLock true to null
             }
             val fallback = ctx.editor.lastCopiedText
@@ -208,7 +208,7 @@ internal class SessionComposerOps(
                 live?.expectedInputText = combined
                 live?.consumedSpan?.set(true)
                 ctx.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                ctx.statsManager.recordUsage(session.trigger)
+                ctx.statsManager.recordUsage(session.commandName)
                 true to null
             } else {
                 ctx.performHapticFeedback(HapticFeedbackConstants.REJECT)
@@ -249,7 +249,7 @@ internal class SessionComposerOps(
                 live?.expectedInputText = previousText
                 live?.consumedSpan?.set(true)
                 ctx.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                ctx.statsManager.recordUsage(session.trigger)
+                ctx.statsManager.recordUsage(session.commandName)
                 true to null
             } else {
                 ctx.performHapticFeedback(HapticFeedbackConstants.REJECT)
@@ -297,20 +297,20 @@ internal class SessionComposerOps(
                         else -> ctx.service.getString(R.string.toast_fg_none)
                     }
                     ctx.showToast(msg)
-                    ctx.statsManager.recordUsage(session.trigger)
+                    ctx.statsManager.recordUsage(session.commandName)
                     false to msg
                 }
                 is ForegroundPlan.Single -> {
                     val outcome = insertOps.executeSingleInsertFlow(plan.record.session, plan.record.resultText.orEmpty(), curData.inputViewId, session.trigger, null)
                     if (outcome == InsertOutcome.INSERTED) {
-                        ctx.statsManager.recordUsage(session.trigger)
+                        ctx.statsManager.recordUsage(session.commandName)
                         true to null
                     } else false to outcome.name.lowercase()
                 }
                 is ForegroundPlan.PopOldest -> {
                     val outcome = insertOps.executeSingleInsertFlow(plan.record.session, plan.record.resultText.orEmpty(), curData.inputViewId, session.trigger, plan.totalCount)
                     if (outcome == InsertOutcome.INSERTED) {
-                        ctx.statsManager.recordUsage(session.trigger)
+                        ctx.statsManager.recordUsage(session.commandName)
                         true to null
                     } else false to outcome.name.lowercase()
                 }
@@ -332,8 +332,8 @@ internal class SessionComposerOps(
                         ctx.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                         val msg = ctx.service.getString(R.string.toast_fg_merged, plan.records.size)
                         ctx.showToast(msg)
-                        ctx.statsManager.recordUsage(session.trigger)
-                        ctx.statsManager.recordUsage(firstSession.trigger)
+                        ctx.statsManager.recordUsage(session.commandName)
+                        ctx.statsManager.recordUsage(firstSession.commandName)
                         true to msg
                     } else {
                         ctx.performHapticFeedback(HapticFeedbackConstants.REJECT)

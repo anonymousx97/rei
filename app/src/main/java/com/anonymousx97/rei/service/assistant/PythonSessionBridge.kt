@@ -1,10 +1,10 @@
 package com.anonymousx97.rei.service.assistant
 
 import android.os.Looper
-import com.anonymousx97.rei.R
 import com.anonymousx97.rei.py.HostBridge
 import com.anonymousx97.rei.py.SessionBridgeActions
 import com.anonymousx97.rei.service.OverlayToast
+import com.anonymousx97.rei.service.OverlayWindowSupport
 import com.anonymousx97.rei.service.PromptStyle
 import com.anonymousx97.rei.service.ScreenshotCaptureResult
 import com.anonymousx97.rei.service.SnapshotBounds
@@ -14,7 +14,10 @@ import com.anonymousx97.rei.service.assistant.session.SessionInsertOps
 import com.anonymousx97.rei.service.assistant.session.SessionSendOps
 import com.anonymousx97.rei.session.ChatFingerprintMatcher
 import com.anonymousx97.rei.session.ContextMatch
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Wires Kotlin [SessionBridgeActions] invoked by `HostBridge` from Python background threads
@@ -63,10 +66,23 @@ internal fun buildPythonSessionActions(
         description: String?
     ): String = imeCommiter.commitMedia(moduleId, memId, mimeType, targetPackage, description)
 
-    override fun clipboardSet(moduleId: String?, sessionId: String?, text: String): String {
-        val (ok, err) = runBlocking {
-            composerOps.performSdkClipboardSet(moduleId.orEmpty(), sessionId.orEmpty(), text)
+    override suspend fun imeCommitMediaSuspend(
+        moduleId: String?,
+        memId: String,
+        mimeType: String,
+        targetPackage: String?,
+        description: String?
+    ): String = imeCommiter.promptImeMutex.withLock {
+        withContext(Dispatchers.IO) {
+            imeCommiter.commitMedia(moduleId, memId, mimeType, targetPackage, description)
         }
+    }
+
+    override fun clipboardSet(moduleId: String?, sessionId: String?, text: String): String =
+        runBlocking { clipboardSetSuspend(moduleId, sessionId, text) }
+
+    override suspend fun clipboardSetSuspend(moduleId: String?, sessionId: String?, text: String): String {
+        val (ok, err) = composerOps.performSdkClipboardSet(moduleId.orEmpty(), sessionId.orEmpty(), text)
         return if (ok) HostBridge.okJson(true) else HostBridge.errJson(mapSessionErrCode(err), err ?: "clipboard_failed")
     }
 
@@ -79,8 +95,13 @@ internal fun buildPythonSessionActions(
     }
 
     override fun toast(message: String) {
+        val anchor = if (!ctx.isDestroyed() && Looper.myLooper() != Looper.getMainLooper()) {
+            PromptAnchorResolver.resolve(ctx.service, ctx.screenBridge, null)
+        } else {
+            null
+        }
         ctx.handler.post {
-            if (!ctx.isDestroyed()) overlayToast.show(message.take(200))
+            if (!ctx.isDestroyed()) overlayToast.show(message.take(200), anchor)
         }
     }
 
@@ -98,64 +119,93 @@ internal fun buildPythonSessionActions(
     override fun ctxIsContextChanged(sessionId: String): Boolean =
         ctx.sessionManager.getLiveState(sessionId)?.contextChanged?.get() ?: true
 
-    override fun ctxInsert(moduleId: String?, sessionId: String, text: String, clearInput: Boolean, markDone: Boolean): String {
-        val (ok, reason) = runBlocking {
-            insertOps.performCtxInsert(sessionId, moduleId.orEmpty(), text, clearInput, markDone)
-        }
+    override fun ctxInsert(moduleId: String?, sessionId: String, text: String, clearInput: Boolean, markDone: Boolean): String =
+        runBlocking { ctxInsertSuspend(moduleId, sessionId, text, clearInput, markDone) }
+
+    override suspend fun ctxInsertSuspend(moduleId: String?, sessionId: String, text: String, clearInput: Boolean, markDone: Boolean): String {
+        val (ok, reason) = insertOps.performCtxInsert(sessionId, moduleId.orEmpty(), text, clearInput, markDone)
         return if (ok) HostBridge.okJson(true) else HostBridge.errJson(mapSessionErrCode(reason), reason ?: "insert_failed")
     }
 
-    override fun ctxSend(moduleId: String?, sessionId: String, text: String, clearInput: Boolean, markDone: Boolean, replyOverrideJson: String?, confirm: Boolean): String {
-        val (ok, reason) = runBlocking {
-            sendOps.performCtxSend(sessionId, moduleId.orEmpty(), text, clearInput, markDone, replyOverrideJson, confirm)
-        }
+    override fun ctxSend(moduleId: String?, sessionId: String, text: String, clearInput: Boolean, markDone: Boolean, replyOverrideJson: String?, confirm: Boolean): String =
+        runBlocking { ctxSendSuspend(moduleId, sessionId, text, clearInput, markDone, replyOverrideJson, confirm) }
+
+    override suspend fun ctxSendSuspend(moduleId: String?, sessionId: String, text: String, clearInput: Boolean, markDone: Boolean, replyOverrideJson: String?, confirm: Boolean): String {
+        val (ok, reason) = sendOps.performCtxSend(sessionId, moduleId.orEmpty(), text, clearInput, markDone, replyOverrideJson, confirm)
         return if (ok) HostBridge.okJson(true) else HostBridge.errJson(mapSessionErrCode(reason), reason ?: "send_failed")
     }
 
-    override fun ctxNotify(moduleId: String?, sessionId: String, text: String, clearInput: Boolean, markDone: Boolean, editId: String?): String {
-        val (id, reason) = runBlocking {
-            composerOps.performCtxNotify(sessionId, moduleId.orEmpty(), text, clearInput, markDone, editId)
-        }
+    override fun ctxNotify(moduleId: String?, sessionId: String, text: String, clearInput: Boolean, markDone: Boolean, editId: String?): String =
+        runBlocking { ctxNotifySuspend(moduleId, sessionId, text, clearInput, markDone, editId) }
+
+    override suspend fun ctxNotifySuspend(moduleId: String?, sessionId: String, text: String, clearInput: Boolean, markDone: Boolean, editId: String?): String {
+        val (id, reason) = composerOps.performCtxNotify(sessionId, moduleId.orEmpty(), text, clearInput, markDone, editId)
         return if (id != null) HostBridge.okJson(id) else HostBridge.errJson(mapSessionErrCode(reason), reason ?: "notify_failed")
     }
 
-    override fun ctxClearInput(moduleId: String?, sessionId: String): String {
-        val (ok, reason) = runBlocking { composerOps.performCtxClearInput(sessionId, moduleId.orEmpty()) }
+    override fun ctxClearInput(moduleId: String?, sessionId: String): String =
+        runBlocking { ctxClearInputSuspend(moduleId, sessionId) }
+
+    override suspend fun ctxClearInputSuspend(moduleId: String?, sessionId: String): String {
+        val (ok, reason) = composerOps.performCtxClearInput(sessionId, moduleId.orEmpty())
         return if (ok) HostBridge.okJson(true) else HostBridge.errJson(mapSessionErrCode(reason), reason ?: "clear_failed")
     }
 
-    override fun ctxSetText(moduleId: String?, sessionId: String, text: String, undoText: String?): String {
-        val (ok, reason) = runBlocking { composerOps.performCtxSetText(sessionId, moduleId.orEmpty(), text, undoText) }
+    override fun ctxSetText(moduleId: String?, sessionId: String, text: String, undoText: String?): String =
+        runBlocking { ctxSetTextSuspend(moduleId, sessionId, text, undoText) }
+
+    override suspend fun ctxSetTextSuspend(moduleId: String?, sessionId: String, text: String, undoText: String?): String {
+        val (ok, reason) = composerOps.performCtxSetText(sessionId, moduleId.orEmpty(), text, undoText)
         return if (ok) HostBridge.okJson(true) else HostBridge.errJson(mapSessionErrCode(reason), reason ?: "set_text_failed")
     }
 
-    override fun ctxPaste(moduleId: String?, sessionId: String, keepPrefix: String, undoText: String?): String {
-        val (ok, reason) = runBlocking { composerOps.performCtxPaste(sessionId, moduleId.orEmpty(), keepPrefix, undoText) }
+    override fun ctxPaste(moduleId: String?, sessionId: String, keepPrefix: String, undoText: String?): String =
+        runBlocking { ctxPasteSuspend(moduleId, sessionId, keepPrefix, undoText) }
+
+    override suspend fun ctxPasteSuspend(moduleId: String?, sessionId: String, keepPrefix: String, undoText: String?): String {
+        val (ok, reason) = composerOps.performCtxPaste(sessionId, moduleId.orEmpty(), keepPrefix, undoText)
         return if (ok) HostBridge.okJson(true) else HostBridge.errJson(mapSessionErrCode(reason), reason ?: "paste_failed")
     }
 
-    override fun ctxUndo(moduleId: String?, sessionId: String, currentText: String): String {
-        val (ok, reason) = runBlocking { composerOps.performCtxUndo(sessionId, moduleId.orEmpty(), currentText) }
+    override fun ctxUndo(moduleId: String?, sessionId: String, currentText: String): String =
+        runBlocking { ctxUndoSuspend(moduleId, sessionId, currentText) }
+
+    override suspend fun ctxUndoSuspend(moduleId: String?, sessionId: String, currentText: String): String {
+        val (ok, reason) = composerOps.performCtxUndo(sessionId, moduleId.orEmpty(), currentText)
         return if (ok) HostBridge.okJson(true) else HostBridge.errJson(mapSessionErrCode(reason), reason ?: "undo_failed")
     }
 
-    override fun ctxFg(moduleId: String?, sessionId: String, precedingText: String): String {
-        val (ok, msg) = runBlocking { composerOps.performCtxFg(sessionId, moduleId.orEmpty(), precedingText) }
+    override fun ctxFg(moduleId: String?, sessionId: String, precedingText: String): String =
+        runBlocking { ctxFgSuspend(moduleId, sessionId, precedingText) }
+
+    override suspend fun ctxFgSuspend(moduleId: String?, sessionId: String, precedingText: String): String {
+        val (ok, msg) = composerOps.performCtxFg(sessionId, moduleId.orEmpty(), precedingText)
         return if (ok) HostBridge.okJson(msg ?: "") else HostBridge.errJson(mapSessionErrCode(msg), msg ?: "fg_failed")
     }
 
-    override fun ctxWorking(sessionId: String, label: String) {
-        ctx.floatingPillOverlay.showWorking(sessionId, label.ifBlank { ctx.service.getString(R.string.overlay_working) })
-    }
-
-    override fun ctxStopWorking(sessionId: String) {
-        ctx.floatingPillOverlay.dismissWorking(sessionId)
-    }
-
-    override fun ctxCommitSend(ownerId: String, moduleId: String?, sessionId: String, sendRef: Int, expectedText: String): String {
-        val (ok, reason) = runBlocking {
-            sendOps.performCtxCommitSend(ownerId, moduleId.orEmpty(), sessionId, sendRef, expectedText)
+    override fun ctxDisplay(sessionId: String, text: String, current: Double, total: Double) {
+        val anchor = if (!ctx.isDestroyed() &&
+            !ctx.floatingPillOverlay.hasOwner(sessionId) &&
+            Looper.myLooper() != Looper.getMainLooper()
+        ) {
+            val targetPkg = ctx.sessionManager.getLiveState(sessionId)?.originPackage
+            PromptAnchorResolver.resolve(ctx.service, ctx.screenBridge, null, targetPkg)
+        } else {
+            null
         }
+        ctx.floatingPillOverlay.showDisplay(sessionId, text, current, total, anchor = anchor)
+    }
+
+    override fun ctxDisplayHide(sessionId: String) {
+        ctx.leaseWatchdog.release("display", sessionId)
+        ctx.floatingPillOverlay.dismissDisplay(sessionId)
+    }
+
+    override fun ctxCommitSend(ownerId: String, moduleId: String?, sessionId: String, sendRef: Int, expectedText: String): String =
+        runBlocking { ctxCommitSendSuspend(ownerId, moduleId, sessionId, sendRef, expectedText) }
+
+    override suspend fun ctxCommitSendSuspend(ownerId: String, moduleId: String?, sessionId: String, sendRef: Int, expectedText: String): String {
+        val (ok, reason) = sendOps.performCtxCommitSend(ownerId, moduleId.orEmpty(), sessionId, sendRef, expectedText)
         return if (ok) HostBridge.okJson(true) else HostBridge.errJson(mapSessionErrCode(reason), reason ?: "send_click_failed")
     }
 
@@ -165,12 +215,19 @@ internal fun buildPythonSessionActions(
     override fun cancelNotification(notifId: Int): String =
         ctx.app.cancelCustomNotification(notifId)
 
+    override suspend fun showDialogSuspend(moduleId: String?, specJson: String): String =
+        imeCommiter.promptImeMutex.withLock {
+            withContext(Dispatchers.IO) {
+                showDialog(moduleId, specJson)
+            }
+        }
+
     override fun showDialog(moduleId: String?, specJson: String): String {
         if (ctx.isDestroyed() || ctx.securityGuard.isPaused()) {
             return HostBridge.errJson(HostBridge.CODE_PAUSED, "paused")
         }
         val pausedCheck = { ctx.isDestroyed() || ctx.securityGuard.isPaused() }
-        val promptAnchor = ctx.promptOverlay.peekNextPromptAnchor()
+        val promptAnchor = ctx.promptOverlay.peekNextPromptAnchor(moduleId)
             ?: if (Looper.myLooper() != Looper.getMainLooper()) {
                 PromptAnchorResolver.resolve(ctx.service, ctx.screenBridge, null)
             } else {
@@ -222,6 +279,35 @@ internal fun buildPythonSessionActions(
     }
 
     override fun jobSchedule(moduleId: String?, specJson: String): String = ctx.app.scheduleJobFromJson(specJson)
+
+    override fun overlayDraw(ownerId: String, moduleId: String?, specJson: String): String {
+        if (ctx.isDestroyed() || ctx.securityGuard.isPaused()) {
+            return HostBridge.errJson(HostBridge.CODE_PAUSED, "paused")
+        }
+        val targetPkg = ctx.sessionManager.getLiveState(ownerId)?.originPackage
+        val anchor = PromptAnchorResolver.resolve(ctx.service, ctx.screenBridge, null, targetPkg)
+        val (ok, err) = ctx.pluginOverlayHost.draw(
+            ownerId = ownerId.ifBlank { null },
+            moduleId = moduleId,
+            specJson = specJson,
+            anchor = anchor
+        )
+        return if (ok) HostBridge.okJson(true) else HostBridge.errJson(HostBridge.CODE_ACTION_FAILED, err ?: "overlay_failed")
+    }
+
+    override fun overlayDismiss(overlayId: String): String {
+        ctx.leaseWatchdog.release("overlay", overlayId)
+        return HostBridge.okJson(ctx.pluginOverlayHost.dismiss(overlayId))
+    }
+
+    override fun overlayCanDraw(): String =
+        HostBridge.okJson(OverlayWindowSupport.canDrawOverlays(ctx.service))
+
+    override fun leasePing(kind: String, key: String) {
+        if (!ctx.isDestroyed() && !ctx.securityGuard.isPaused()) {
+            ctx.leaseWatchdog.ping(kind, key)
+        }
+    }
 
     override fun jobRunNow(moduleId: String?, taskId: String, argsJson: String, kwargsJson: String): String =
         ctx.app.runTaskNow(taskId, argsJson, kwargsJson)

@@ -40,6 +40,7 @@ import com.anonymousx97.rei.manager.SecurityGuard
 import com.anonymousx97.rei.module.ModuleLimits
 import com.anonymousx97.rei.service.MediaImeService
 import com.anonymousx97.rei.service.MediaNotificationListener
+import com.anonymousx97.rei.service.OverlayWindowSupport
 import com.anonymousx97.rei.service.assistant.setClipboardText
 import com.anonymousx97.rei.storage.ConfinedStorage
 import com.anonymousx97.rei.ui.components.AppEntry
@@ -65,12 +66,12 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
     val scope = rememberCoroutineScope()
 
     var appliedPrefixes by remember { mutableStateOf(commandManager.getTriggerPrefixes()) }
-    var triggerPrefix by remember { mutableStateOf(appliedPrefixes.joinToString(" ")) }
+    val appliedPrimary = appliedPrefixes.firstOrNull() ?: CommandManager.DEFAULT_PREFIX
+    var triggerPrefix by remember { mutableStateOf(appliedPrimary) }
     var prefixError by remember { mutableStateOf<String?>(null) }
     var prefixAppliedStatus by remember { mutableStateOf<String?>(null) }
 
     val prefixErrorLength = stringResource(R.string.settings_prefix_error_length)
-    val prefixErrorWhitespace = stringResource(R.string.settings_prefix_error_whitespace)
     val prefixErrorAlphanumeric = stringResource(R.string.settings_prefix_error_alphanumeric)
 
     var appliedClosing by remember { mutableStateOf(commandManager.getClosingTrigger()) }
@@ -103,6 +104,7 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
     var dndAccessGranted by remember { mutableStateOf(app.deviceController.hasDndAccess()) }
     var notifAccessGranted by remember { mutableStateOf(MediaNotificationListener.hasNotificationAccess(context)) }
     var mediaImeEnabled by remember { mutableStateOf(MediaImeService.isImeEnabled(context)) }
+    var overlayGranted by remember { mutableStateOf(OverlayWindowSupport.canDrawOverlays(context)) }
     val storagePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -125,6 +127,7 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
             dndAccessGranted = app.deviceController.hasDndAccess()
             notifAccessGranted = MediaNotificationListener.hasNotificationAccess(context)
             mediaImeEnabled = MediaImeService.isImeEnabled(context)
+            overlayGranted = OverlayWindowSupport.canDrawOverlays(context)
         }
     }
 
@@ -153,18 +156,18 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface
             )
+            Spacer(modifier = Modifier.height(rhythm.groupGap))
+            val hasUnsavedPrefixChanges = triggerPrefix.trim() != appliedPrimary
+            val primaryDisplay = triggerPrefix.trim().ifEmpty { appliedPrimary }
+            Text(
+                text = stringResource(R.string.settings_trigger_prefix_title),
+                fontSize = rhythm.bodySize,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
             Spacer(modifier = Modifier.height(rhythm.tightGap))
-            val parsedPrefixes = remember(triggerPrefix) { CommandManager.parseTriggerPrefixes(triggerPrefix) }
-            val hasUnsavedPrefixChanges = parsedPrefixes != appliedPrefixes
-            val primaryDisplay = parsedPrefixes.firstOrNull() ?: appliedPrefixes.firstOrNull() ?: CommandManager.DEFAULT_PREFIX
             Text(
                 text = stringResource(R.string.settings_trigger_prefix_desc, primaryDisplay),
-                fontSize = rhythm.bodySize,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(rhythm.formGap))
-            Text(
-                text = "Combine symbols (e.g. ./ or !!) or separate multiple with spaces (e.g. . ./). Applies live.",
                 fontSize = rhythm.captionSize,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -178,7 +181,7 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
                     value = triggerPrefix,
                     onValueChange = { input ->
                         triggerPrefix = input
-                        prefixError = null
+                        prefixError = if (input.trim().any { it.isWhitespace() }) closingErrorWhitespace else null
                         prefixAppliedStatus = null
                     },
                     isError = prefixError != null,
@@ -186,26 +189,27 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
                 )
                 Button(
                     onClick = {
-                        val tokens = CommandManager.parseTriggerPrefixes(triggerPrefix)
+                        val candidate = triggerPrefix.trim()
                         prefixError = when {
-                            tokens.isEmpty() -> prefixErrorLength
-                            tokens.any { tok -> tok.any { it.isWhitespace() } } -> prefixErrorWhitespace
-                            tokens.any { tok -> tok.any { it.isLetterOrDigit() } } -> prefixErrorAlphanumeric
-                            tokens.any { !ModuleLimits.isValidTriggerPrefix(it) } ->
-                                "Each trigger must be 1-${ModuleLimits.MAX_TRIGGER_PREFIX_LENGTH} symbols"
+                            candidate.isEmpty() -> prefixErrorLength
+                            candidate.any { it.isWhitespace() } -> closingErrorWhitespace
+                            candidate.any { it.isLetterOrDigit() } -> prefixErrorAlphanumeric
+                            !ModuleLimits.isValidTriggerPrefix(candidate) ->
+                                "Must be 1-${ModuleLimits.MAX_TRIGGER_PREFIX_LENGTH} symbols"
                             else -> null
                         }
                         if (prefixError == null) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (commandManager.setTriggerPrefixes(tokens)) {
-                                appliedPrefixes = tokens
-                                triggerPrefix = tokens.joinToString(" ")
-                                prefixAppliedStatus = "Applied: ${tokens.joinToString(" ")}"
+                            val single = listOf(candidate)
+                            if (commandManager.setTriggerPrefixes(single)) {
+                                appliedPrefixes = single
+                                triggerPrefix = candidate
+                                prefixAppliedStatus = "Applied: $candidate"
                                 scope.launch(Dispatchers.IO) {
-                                    app.moduleRuntime.updateGlobalPrefixes(tokens)
+                                    app.moduleRuntime.updateGlobalPrefixes(single)
                                 }
                             } else {
-                                prefixError = prefixErrorAlphanumeric
+                                prefixError = "Must be 1-${ModuleLimits.MAX_TRIGGER_PREFIX_LENGTH} symbols"
                             }
                         }
                     },
@@ -235,7 +239,7 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
             Spacer(modifier = Modifier.height(rhythm.groupGap))
             SlateDivider()
             Spacer(modifier = Modifier.height(rhythm.groupGap))
-            val hasUnsavedClosingChanges = closingTrigger != appliedClosing
+            val hasUnsavedClosingChanges = closingTrigger.trim() != appliedClosing
             Text(
                 text = stringResource(R.string.settings_closing_trigger_toggle),
                 fontSize = rhythm.bodySize,
@@ -258,7 +262,7 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
                     value = closingTrigger,
                     onValueChange = { input ->
                         closingTrigger = input
-                        closingError = if (input.any { it.isWhitespace() }) closingErrorWhitespace else null
+                        closingError = if (input.trim().any { it.isWhitespace() }) closingErrorWhitespace else null
                         closingAppliedStatus = null
                     },
                     isError = closingError != null,
@@ -266,7 +270,7 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
                 )
                 Button(
                     onClick = {
-                        val candidate = closingTrigger
+                        val candidate = closingTrigger.trim()
                         closingError = when {
                             candidate.isEmpty() -> closingErrorEmpty
                             candidate.any { it.isWhitespace() } -> closingErrorWhitespace
@@ -285,7 +289,7 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
                                     app.moduleRuntime.updateGlobalClosingTrigger(candidate)
                                 }
                             } else {
-                                closingError = closingErrorWhitespace
+                                closingError = "Must be 1-${ModuleLimits.MAX_TRIGGER_PREFIX_LENGTH} symbols"
                             }
                         }
                     },
@@ -583,6 +587,27 @@ fun SettingsScreen(app: ReiApp, commandManager: CommandManager, securityGuard: S
                     try {
                         context.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
                     } catch (_: Exception) {
+                    }
+                }
+            )
+            Spacer(modifier = Modifier.height(rhythm.formGap))
+            SlateDivider()
+            Spacer(modifier = Modifier.height(rhythm.formGap))
+            PermissionRow(
+                title = stringResource(R.string.settings_overlay_perm_title),
+                desc = stringResource(R.string.settings_overlay_perm_desc),
+                granted = overlayGranted,
+                onClick = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        try {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                            )
+                        } catch (_: Exception) {
+                        }
                     }
                 }
             )

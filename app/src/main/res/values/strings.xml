@@ -18,12 +18,13 @@
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
-    <string name="settings_trigger_prefix_desc">Symbol(s) used before command names (e.g., %1$sping).</string>
+    <string name="settings_triggers_title" translatable="false">Triggers</string>
+    <string name="settings_trigger_prefix_title" translatable="false">Trigger prefix</string>
+    <string name="settings_trigger_prefix_desc">Symbol(s) used before command names (e.g., %1$sping). One trigger only — single or multiple symbols, no spaces.</string>
     <string name="settings_prefix_error_length">Cannot be empty</string>
     <string name="settings_prefix_error_whitespace">Cannot be whitespace</string>
     <string name="settings_prefix_error_alphanumeric">Cannot be a letter or digit</string>
-    <string name="settings_triggers_title" translatable="false">Triggers</string>
-    <string name="settings_closing_trigger_toggle" translatable="false">Closing trigger (optional)</string>
+    <string name="settings_closing_trigger_toggle" translatable="false">Closing trigger</string>
     <string name="settings_closing_trigger_desc" translatable="false">Only used by commands that need an ending marker (e.g., .now and .py). One trigger only — single or multiple symbols, no spaces.</string>
     <string name="settings_closing_trigger_error_empty" translatable="false">Cannot be empty</string>
     <string name="settings_closing_trigger_error_whitespace" translatable="false">Use one trigger only (no spaces)</string>
@@ -249,11 +250,19 @@
 
     <!-- Console REPL & Dump helper notification -->
     <string name="console_title" translatable="false">Console</string>
-    <string name="console_empty" translatable="false">Console is empty. Run Python below or trigger a plugin.</string>
-    <string name="console_input_hint" translatable="false">Python expression or statement…</string>
-    <string name="console_run" translatable="false">Run</string>
+    <string name="console_empty" translatable="false">No logs yet. Trigger a plugin or task to see output.</string>
     <string name="console_dump_countdown" translatable="false">Dumping in %1$ds…</string>
     <string name="console_clear" translatable="false">Clear</string>
+    <string name="console_verbose" translatable="false">Verbose</string>
+    <string name="console_restart" translatable="false">Restart</string>
+    <string name="console_restart_title" translatable="false">Restart Python</string>
+    <string name="console_restart_soft" translatable="false">Soft (Reload SDK &amp; modules)</string>
+    <string name="console_restart_soft_desc" translatable="false">Re-imports sdk/ and reloads plugins, built-ins, adapters, and tasks in-place. No service disconnect.</string>
+    <string name="console_restart_hard" translatable="false">Hard (Kill &amp; respawn :python)</string>
+    <string name="console_restart_hard_desc" translatable="false">Kills and respawns the isolated :python worker for a fresh interpreter. Accessibility stays connected and logs/dumps are preserved.</string>
+    <string name="console_restart_soft_done" translatable="false">Soft restart complete</string>
+    <string name="console_restart_hard_done" translatable="false">:python worker respawned</string>
+    <string name="console_restart_soft_failed" translatable="false">Restart fell back or failed — check logs</string>
     <string name="console_paused_note" translatable="false">Global Pause is ON — screen actions are blocked.</string>
     <string name="dump_notif_title" translatable="false">Rei Screen Capture</string>
     <string name="dump_notif_body" translatable="false">Tap to capture the current app\'s screen</string>
@@ -282,7 +291,6 @@
     <string name="storage_desc_denied" translatable="false">Not granted. Needed for plugins that read shared files or media.</string>
 
     <!-- Floating pills & deferred notification toggle -->
-    <string name="overlay_working" translatable="false">Working…</string>
     <string name="settings_deferred_notif_title" translatable="false">Deferred result notifications</string>
     <string name="settings_deferred_notif_desc" translatable="false">Show a silent notification alongside the floating Insert button.</string>
     <string name="session_action_send" translatable="false">Send</string>
@@ -326,4 +334,6 @@
     <string name="modules_action_install_reqs" translatable="false">Install deps</string>
     <string name="share_received_uri" translatable="false">Audio ready</string>
     <string name="toast_send_kept_reason" translatable="false">Could not send (%1$s) — result kept</string>
+    <string name="settings_overlay_perm_title" translatable="false">Display over other apps</string>
+    <string name="settings_overlay_perm_desc" translatable="false">Lets status pills, toasts, and overlays draw below Quick Settings and stay scoped to the target app.</string>
 </resources>

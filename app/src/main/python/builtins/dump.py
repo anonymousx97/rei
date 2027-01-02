@@ -13,14 +13,14 @@ s = sdk.app.session("*")
 
 
 @s.cmd("dump", match="end", auto_clear=False)
-def dump(ctx):
+async def dump(ctx):
     try:
-        count = sdk.dump()
+        count = await sdk.dump()
     except SdkError:
         sdk.toast("Could not dump screen")
         return
     try:
-        ctx.set_text(ctx.before)
+        await ctx.set_text(ctx.before)
     except SdkError:
         pass
     sdk.toast(f"Screen dumped ({count} nodes)")

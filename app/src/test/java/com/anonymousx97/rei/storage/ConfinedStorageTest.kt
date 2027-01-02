@@ -37,10 +37,12 @@ class ConfinedStorageTest {
         }
 
         val outside = tempFolder.newFile("outside.txt").apply { writeText("escape") }
+        val scanned = mutableListOf<Pair<String, String>>()
         val storage = ConfinedStorage(
             allowedRoot = root,
             blockedDirs = listOf(privateDir),
-            permissionGranted = { true }
+            permissionGranted = { true },
+            onFileWritten = { file, mime -> scanned.add(file.name to mime) }
         )
 
         // Blocked paths
@@ -76,6 +78,7 @@ class ConfinedStorageTest {
         val (writeOk, writeErr) = storage.writeMedia("Download/copied.opus", memId, memStore)
         assertTrue(writeErr.orEmpty(), writeOk)
         assertArrayEquals(voiceFile.readBytes(), File(root, "Download/copied.opus").readBytes())
+        assertEquals(listOf("copied.opus" to "audio/ogg"), scanned)
 
         // resolve() returns validated canonical path for streaming and blocks restricted dirs
         val (resolved, resolveErr) = storage.resolve("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes/PTT-1.opus")

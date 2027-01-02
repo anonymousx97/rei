@@ -39,6 +39,8 @@ import com.anonymousx97.rei.service.assistant.session.SessionComposerOps
 import com.anonymousx97.rei.service.assistant.session.SessionContextOps
 import com.anonymousx97.rei.service.assistant.session.SessionInsertOps
 import com.anonymousx97.rei.service.assistant.session.SessionSendOps
+import com.anonymousx97.rei.service.overlay.PluginOverlayHost
+import com.anonymousx97.rei.service.overlay.TapAction
 import com.anonymousx97.rei.session.AppAdapterHost
 import com.anonymousx97.rei.session.SessionManager
 import com.anonymousx97.rei.session.SessionNotificationHelper
@@ -67,6 +69,7 @@ class AssistantService : AccessibilityService() {
         const val PROCESSING_WATCHDOG_MS = 120_000L
         const val FOCUS_FALLBACK_MIN_INTERVAL_MS = 300L
         const val CONTENT_CHANGED_THROTTLE_MS = 250L
+        const val OVERLAY_STATE_CHECK_DEBOUNCE_MS = 100L
         const val MODULE_DEBOUNCE_MS = 300L
     }
 
@@ -128,6 +131,24 @@ class AssistantService : AccessibilityService() {
     private val contextOverlay by lazy { ContextOverlay(this@AssistantService, handler) }
     private val promptOverlay by lazy { PromptOverlay(this@AssistantService, handler) }
     private val floatingPillOverlay by lazy { FloatingPillOverlay(this@AssistantService, handler) }
+    private val leaseWatchdog by lazy {
+        LeaseWatchdog(handler = handler) { kind, key ->
+            LogBuffer.log("Watchdog", "lease expired: $kind:$key")
+            when (kind) {
+                "display" -> floatingPillOverlay.dismissDisplay(key)
+                "overlay" -> if (::appRef.isInitialized) pluginOverlayHost.dismiss(key)
+            }
+        }
+    }
+    private val pluginOverlayHost by lazy {
+        PluginOverlayHost(
+            context = this@AssistantService,
+            handler = handler,
+            memStore = appRef.memStore,
+            onAction = ::handlePluginOverlayAction,
+            onDismissed = ::handlePluginOverlayDismissed
+        )
+    }
 
     private val nodeHelper by lazy {
         NodeInputHelper(
@@ -179,6 +200,7 @@ class AssistantService : AccessibilityService() {
                     contextOverlay.dismiss()
                     promptOverlay.dismiss()
                     floatingPillOverlay.dismissAll()
+                    pluginOverlayHost.dismissAll()
                 }
                 if (::sessionCtx.isInitialized) sessionCtx.cancelActiveInsertJobs()
                 if (::appRef.isInitialized) {
@@ -278,8 +300,13 @@ class AssistantService : AccessibilityService() {
                             val nowPaused = securityGuard.isPaused()
                             if (nowPaused) {
                                 pauseActiveWork()
-                            } else if (lastWasPaused && ::appRef.isInitialized) {
-                                appRef.taskScheduler.dispatchEvent("global_resume")
+                            } else {
+                                if (::appRef.isInitialized) {
+                                    appRef.backendExecutor.execute { appRef.pythonHost.onResumed() }
+                                }
+                                if (lastWasPaused && ::appRef.isInitialized) {
+                                    appRef.taskScheduler.dispatchEvent("global_resume")
+                                }
                             }
                             lastWasPaused = nowPaused
                             syncTaskListenersAsync()
@@ -371,6 +398,8 @@ class AssistantService : AccessibilityService() {
                 contextOverlay = contextOverlay,
                 promptOverlay = promptOverlay,
                 floatingPillOverlay = floatingPillOverlay,
+                pluginOverlayHost = pluginOverlayHost,
+                leaseWatchdog = leaseWatchdog,
                 isDestroyed = { isDestroyed },
                 showToast = ::showToast,
                 performHapticFeedback = ::performHapticFeedback,
@@ -388,6 +417,20 @@ class AssistantService : AccessibilityService() {
             )
             imeCommiter.attachRecoveryHook()
             imeCommiter.recoverPendingImeIfAny()
+            app.pythonHost.onWorkerDisconnected = {
+                leaseWatchdog.clearAll()
+                floatingPillOverlay.dismissAll()
+                pluginOverlayHost.dismissAll()
+            }
+            app.pythonHost.onWatchdogExhausted = {
+                securityGuard.setPaused(true)
+                handler.post {
+                    if (!isDestroyed) {
+                        overlayToast.show("Python worker stopped after repeated hangs — Global Pause enabled")
+                        updateTriggers()
+                    }
+                }
+            }
             promptOverlay.setReanchorCallback { pkg, deliver ->
                 if (isDestroyed || !::appRef.isInitialized) return@setReanchorCallback
                 try {
@@ -412,19 +455,13 @@ class AssistantService : AccessibilityService() {
                     SessionNotificationHelper.showDumpHelper(applicationContext)
                 }
                 val sync = moduleRuntime.store.syncDefaultsOnAppUpdate()
-                if (sync.updated.isNotEmpty()) {
-                    LogBuffer.log("Modules", "synced ${sync.updated.size} bundled file(s): ${sync.updated.joinToString(",")}")
-                }
-                if (sync.diverged.isNotEmpty()) {
-                    // Log only; never spawn TYPE_ACCESSIBILITY_OVERLAY during activity launch/reconnect.
-                    LogBuffer.log("Modules", "diverged local edits kept (${sync.diverged.size}): ${sync.diverged.joinToString(",")}")
-                }
-                app.pythonHost.bootstrapSdk(app.hostBridge)
+                val divergedSdk = com.anonymousx97.rei.module.logBundledSyncResult(sync)
+                app.pythonHost.bootstrapSdk(divergedSdk)
                 val prefixes = commandManager.getTriggerPrefixes()
                 val closing = commandManager.getClosingTrigger()
                 commandManager.warmCache()
                 cachedPrefix = prefixes.first()
-                moduleRuntime.reloadAll(prefixes, closing)
+                moduleRuntime.reloadAll(prefixes, closing, divergedFiles = sync.diverged)
                 app.taskScheduler.warmIndex()
                 if (!isDestroyed) {
                     serviceEventsReady = true
@@ -456,17 +493,23 @@ class AssistantService : AccessibilityService() {
         // Early return while booting/updating so nothing stalls Accessibility during reconnect.
         if (isDestroyed || !serviceEventsReady || event == null) return
         when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                if (hasAnyActiveOverlay()) {
+                    scheduleOverlayStateCheck()
+                }
+                return
+            }
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 val evPkg = event.packageName?.toString()
-                if (promptOverlay.isActive()) {
-                    promptOverlay.handleWindowPackageChange(
-                        eventPkg = evPkg,
-                        ownPkg = packageName,
-                        cachedImePkg = taskEventBridge.peekCachedImePackage()
-                    )
-                    if (promptOverlay.isActive() && evPkg != null && evPkg == promptOverlay.activeTargetPackage()) {
-                        scheduleOverlayBoundsCheck(evPkg)
+                if (hasAnyActiveOverlay()) {
+                    if (promptOverlay.isActive() && !promptOverlay.isFloatingActive()) {
+                        promptOverlay.handleWindowPackageChange(
+                            eventPkg = evPkg,
+                            ownPkg = packageName,
+                            cachedImePkg = taskEventBridge.peekCachedImePackage()
+                        )
                     }
+                    scheduleOverlayStateCheck()
                 }
                 val hasTrans = ::appRef.isInitialized && appRef.taskScheduler.hasAppTransitionJobs()
                 val hasLive = ::sessionManager.isInitialized && sessionManager.hasAnyLiveState()
@@ -479,7 +522,7 @@ class AssistantService : AccessibilityService() {
                     moduleRuntime.hasEventListeners(evPkg, "window_changed")
                 ) {
                     val payload = JSONObject().put("package", evPkg).toString()
-                    serviceScope.launch { moduleRuntime.dispatchEvent(evPkg, "window_changed", payload) }
+                    serviceScope.launch { moduleRuntime.dispatchEventSuspend(evPkg, "window_changed", payload) }
                 }
                 return
             }
@@ -492,12 +535,18 @@ class AssistantService : AccessibilityService() {
                 if (promptOverlay.isActive() && evPkg == promptOverlay.activeTargetPackage()) {
                     promptOverlay.requestReanchor()
                 }
+                if (floatingPillOverlay.isActive() && evPkg == floatingPillOverlay.activeTargetPackage()) {
+                    scheduleOverlayStateCheck()
+                }
+                if (pluginOverlayHost.isActive() && evPkg in pluginOverlayHost.activeTargetPackages()) {
+                    scheduleOverlayStateCheck()
+                }
                 if (::sessionCtx.isInitialized && sessionManager.liveStatesForPackage(evPkg).isNotEmpty()) {
                     sessionCtx.scheduleLiveContextRefresh(evPkg)
                 }
                 if (::moduleRuntime.isInitialized && moduleRuntime.hasEventListeners(evPkg, "screen_changed")) {
                     val payload = JSONObject().put("package", evPkg).toString()
-                    serviceScope.launch { moduleRuntime.dispatchEvent(evPkg, "screen_changed", payload) }
+                    serviceScope.launch { moduleRuntime.dispatchEventSuspend(evPkg, "screen_changed", payload) }
                 }
                 return
             }
@@ -660,6 +709,9 @@ class AssistantService : AccessibilityService() {
     private fun pauseActiveWork() {
         imeCommiter.forceRevertIfActive()
         textEditor.flushPendingClipRestore(if (::appRef.isInitialized) appRef.backendExecutor else null)
+        if (::appRef.isInitialized) {
+            appRef.backendExecutor.execute { appRef.pythonHost.onPaused() }
+        }
         taskEventBridge.cancelPendingWork()
         if (::sessionCtx.isInitialized) sessionCtx.cancelTimers()
         cancelWatchdog()
@@ -677,6 +729,8 @@ class AssistantService : AccessibilityService() {
         contextOverlay.dismiss()
         promptOverlay.dismiss()
         floatingPillOverlay.dismissAll()
+        leaseWatchdog.clearAll()
+        if (::appRef.isInitialized) pluginOverlayHost.dismissAll()
     }
 
     override fun onInterrupt() {
@@ -685,6 +739,8 @@ class AssistantService : AccessibilityService() {
         contextOverlay.dismiss()
         promptOverlay.dismiss()
         floatingPillOverlay.dismissAll()
+        leaseWatchdog.clearAll()
+        if (::appRef.isInitialized) pluginOverlayHost.dismissAll()
         overlayToast.dismiss()
     }
 
@@ -761,31 +817,116 @@ class AssistantService : AccessibilityService() {
             // Only dismiss on real orientation rotation; keyboard/height resizes re-anchor instead.
             if (rotated) promptOverlay.dismiss() else if (sizeChanged) promptOverlay.requestReanchor()
         }
+        if (floatingPillOverlay.isActive() && (rotated || sizeChanged)) {
+            scheduleOverlayStateCheck()
+        }
+        if (::appRef.isInitialized && pluginOverlayHost.isActive() && (rotated || sizeChanged)) {
+            scheduleOverlayStateCheck()
+        }
     }
 
-    private fun scheduleOverlayBoundsCheck(pkg: String) {
-        val oldWin = promptOverlay.activeWindow() ?: return
-        if (!::appRef.isInitialized) return
+    private fun handlePluginOverlayAction(
+        overlayId: String,
+        moduleId: String?,
+        ownerId: String?,
+        action: TapAction,
+        nodeId: String?,
+        selectedIds: List<String>
+    ) {
+        if (isDestroyed || !::appRef.isInitialized || securityGuard.isPaused()) return
+        when (action) {
+            is TapAction.Dismiss -> Unit
+            is TapAction.ShowToast -> overlayToast.show(action.text)
+            is TapAction.CommitMedia -> {
+                val targetPkg = ownerId?.let { sessionManager.getLiveState(it)?.originPackage }
+                if (!targetPkg.isNullOrBlank() && !securityGuard.isAllowed(targetPkg)) return
+                serviceScope.launch(Dispatchers.IO) {
+                    val raw = imeCommiter.commitMedia(
+                        moduleId = moduleId,
+                        memId = action.memId,
+                        mimeType = action.mimeType,
+                        targetPackage = targetPkg,
+                        description = action.description
+                    )
+                    try {
+                        val obj = JSONObject(raw)
+                        if (!obj.optBoolean("ok", false)) {
+                            val err = obj.optString("message", obj.optString("code", ""))
+                            if (err.isNotBlank()) showToast(err)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            is TapAction.CopyText -> serviceScope.launch(Dispatchers.IO) {
+                composerOps.performSdkClipboardSet(moduleId.orEmpty(), ownerId.orEmpty(), action.text)
+            }
+            is TapAction.InsertText -> {
+                if (ownerId.isNullOrBlank()) return
+                serviceScope.launch(Dispatchers.IO) {
+                    insertOps.performCtxInsert(ownerId, moduleId.orEmpty(), action.text, clearInput = false, markDone = false)
+                }
+            }
+            is TapAction.PythonCallback -> {
+                val selectedJson = org.json.JSONArray(selectedIds).toString()
+                try {
+                    appRef.backendExecutor.execute {
+                        if (!isDestroyed && !securityGuard.isPaused()) {
+                            appRef.pythonHost.dispatchOverlayCallback(overlayId, "tap", action.actionId, selectedJson)
+                        }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                }
+            }
+        }
+    }
+
+    private fun handlePluginOverlayDismissed(overlayId: String) {
+        if (isDestroyed || !::appRef.isInitialized) return
+        try {
+            appRef.backendExecutor.execute {
+                if (!isDestroyed) {
+                    appRef.pythonHost.dispatchOverlayCallback(overlayId, "dismiss", "", "[]")
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+    }
+
+    private fun hasAnyActiveOverlay(): Boolean =
+        promptOverlay.isActive() ||
+            floatingPillOverlay.isActive() ||
+            (::appRef.isInitialized && pluginOverlayHost.isActive()) ||
+            contextOverlay.isActive() ||
+            overlayToast.isActive()
+
+    private fun scheduleOverlayStateCheck() {
+        if (!::appRef.isInitialized || !hasAnyActiveOverlay()) return
         overlayBoundsCheckRunnable?.let { handler.removeCallbacks(it) }
-        val thresholdPx = dp(PromptStyle.WINDOW_CHANGE_THRESHOLD_DP)
         val r = Runnable {
-            if (isDestroyed || !promptOverlay.isActive()) return@Runnable
+            if (isDestroyed || !hasAnyActiveOverlay()) return@Runnable
+            val promptPkg = if (promptOverlay.isActive()) promptOverlay.activeTargetPackage() else null
+            val pillPkg = if (floatingPillOverlay.isActive()) floatingPillOverlay.activeTargetPackage() else null
+            val pluginPkgs = if (pluginOverlayHost.isActive()) pluginOverlayHost.activeTargetPackages() else emptyList()
+            val ctxPkg = if (contextOverlay.isActive()) contextOverlay.activeTargetPackage() else null
+            val toastPkg = if (overlayToast.isActive()) overlayToast.activeTargetPackage() else null
+            val pkgs = (listOfNotNull(promptPkg, pillPkg, ctxPkg, toastPkg) + pluginPkgs).distinct()
+            if (pkgs.isEmpty()) return@Runnable
             try {
                 appRef.backendExecutor.execute {
-                    if (isDestroyed || !promptOverlay.isActive()) return@execute
-                    val curWin = PromptAnchorResolver.readWindowBoundsForPackage(this, pkg)
-                    if (PromptStyle.didWindowBoundsChangeSignificantly(oldWin, curWin, thresholdPx)) {
-                        promptOverlay.dismiss()
-                    } else if (curWin != null && curWin.bottom != oldWin.bottom) {
-                        // Keyboard opened or closed: re-anchor cleanly above the composer instead of closing.
-                        promptOverlay.requestReanchor()
-                    }
+                    if (isDestroyed || !hasAnyActiveOverlay()) return@execute
+                    val states = pkgs.associateWith { PromptAnchorResolver.inspectTargetWindow(this, it) }
+                    promptPkg?.let { p -> states[p]?.let { promptOverlay.applyTargetWindowState(it) } }
+                    pillPkg?.let { p -> states[p]?.let { floatingPillOverlay.applyTargetWindowState(it) } }
+                    pluginPkgs.forEach { p -> states[p]?.let { pluginOverlayHost.applyTargetWindowState(p, it) } }
+                    ctxPkg?.let { p -> if (states[p]?.visible == false) contextOverlay.dismiss() }
+                    toastPkg?.let { p -> if (states[p]?.visible == false) overlayToast.dismiss() }
                 }
             } catch (_: java.util.concurrent.RejectedExecutionException) {
             }
         }
         overlayBoundsCheckRunnable = r
-        handler.postDelayed(r, 200L)
+        handler.postDelayed(r, OVERLAY_STATE_CHECK_DEBOUNCE_MS)
     }
 
     override fun onDestroy() {
@@ -794,6 +935,8 @@ class AssistantService : AccessibilityService() {
         if (::appRef.isInitialized) {
             appRef.isRuntimeReady = false
             appRef.taskScheduler.onIndexChanged = null
+            appRef.pythonHost.onWorkerDisconnected = null
+            appRef.pythonHost.onWatchdogExhausted = null
         }
         super.onDestroy()
         if (::securityGuard.isInitialized) securityGuard.unregisterListener(securityPrefsListener)
@@ -821,6 +964,8 @@ class AssistantService : AccessibilityService() {
         contextOverlay.dismiss()
         promptOverlay.dismiss()
         floatingPillOverlay.dismissAll()
+        leaseWatchdog.clearAll()
+        if (::appRef.isInitialized) pluginOverlayHost.dismissAll()
         overlayToast.dismiss()
         serviceScope.cancel()
         if (::appRef.isInitialized) appRef.setSessionBridgeActions(null)

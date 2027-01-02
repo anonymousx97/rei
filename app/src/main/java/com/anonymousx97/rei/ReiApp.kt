@@ -28,7 +28,7 @@ import com.anonymousx97.rei.module.ModuleInstallResult
 import com.anonymousx97.rei.module.ModuleEnvStore
 import com.anonymousx97.rei.module.ModuleRuntime
 import com.anonymousx97.rei.py.HostBridge
-import com.anonymousx97.rei.py.PythonHost
+import com.anonymousx97.rei.py.PythonWorkerClient
 import com.anonymousx97.rei.py.SessionBridgeActions
 import com.anonymousx97.rei.service.CardRenderer
 import com.anonymousx97.rei.service.GestureSpec
@@ -78,7 +78,7 @@ class ReiApp : Application() {
         private set
     internal lateinit var confinedStorage: ConfinedStorage
         private set
-    internal lateinit var pythonHost: PythonHost
+    internal lateinit var pythonHost: PythonWorkerClient
         private set
     internal lateinit var hostBridge: HostBridge
         private set
@@ -425,7 +425,7 @@ class ReiApp : Application() {
         if (securityGuard.isPaused()) return HostBridge.errJson(HostBridge.CODE_PAUSED, "paused")
         val jobId = "run-${UUID.randomUUID().toString().take(8)}"
         eventExecutor.execute {
-            if (pythonHost.bootstrapSdk(hostBridge) && !securityGuard.isPaused()) {
+            if (pythonHost.bootstrapSdk() && !securityGuard.isPaused()) {
                 val raw = pythonHost.runTask(jobId, taskId, argsJson, kwargsJson)
                 val ok = try { raw != null && JSONObject(raw).optBoolean("ok", false) } catch (_: Exception) { false }
                 LogBuffer.log("Task", "run_now id=$jobId task=$taskId ok=$ok")
@@ -443,12 +443,13 @@ class ReiApp : Application() {
     }
 
     internal fun showCustomNotification(specJson: String): String {
-        val ok = SessionNotificationHelper.showCustom(this, specJson)
-        return if (ok) HostBridge.okJson(true) else HostBridge.errJson(HostBridge.CODE_ACTION_FAILED, "notification_failed")
+        val notifId = SessionNotificationHelper.showCustom(this, specJson)
+        return if (notifId != null) HostBridge.okJson(notifId)
+        else HostBridge.errJson(HostBridge.CODE_ACTION_FAILED, "notification_failed")
     }
 
     internal fun cancelCustomNotification(notifId: Int): String {
-        SessionNotificationHelper.cancel(this, notifId)
+        SessionNotificationHelper.cancelCustom(this, notifId)
         return HostBridge.okJson(true)
     }
 
@@ -456,8 +457,19 @@ class ReiApp : Application() {
         activeSessionActions = actions
     }
 
+    private fun isAuxiliaryProcess(): Boolean {
+        val procName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            Application.getProcessName()
+        } else {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            am?.runningAppProcesses?.firstOrNull { it.pid == Process.myPid() }?.processName
+        } ?: return false
+        return procName.endsWith(":python")
+    }
+
     override fun onCreate() {
         super.onCreate()
+        if (isAuxiliaryProcess()) return
         // Pre-warm SharedPreferences — triggers async disk load so they're
         // in memory by the time the ViewModel creates managers
         getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -471,7 +483,11 @@ class ReiApp : Application() {
         ramPolicy = RamPolicy(this)
         memStore = MemStore()
         confinedStorage = ConfinedStorage.forAndroid(this)
-        pythonHost = PythonHost(this)
+        pythonHost = PythonWorkerClient(
+            context = this,
+            hostBridgeProvider = { hostBridge },
+            isPausedProvider = { securityGuard.isPaused() }
+        )
         moduleRuntime = ModuleRuntime(this, securityGuard, pythonHost)
         moduleEnvStore = ModuleEnvStore(this)
         sessionManager = SessionManager()
@@ -481,7 +497,7 @@ class ReiApp : Application() {
         taskScheduler = TaskScheduler(this, taskStore).also { sched ->
             sched.isTasksBlocked = { securityGuard.isTasksBlocked() }
             sched.taskRunner = { jobId, taskId, argsJson, kwargsJson ->
-                if (!pythonHost.bootstrapSdk(hostBridge)) {
+                if (!pythonHost.bootstrapSdk()) {
                     false to "python_unavailable"
                 } else {
                     val raw = pythonHost.runTask(jobId, taskId, argsJson, kwargsJson)
@@ -505,6 +521,24 @@ class ReiApp : Application() {
         }
         deviceController = DeviceController(this)
         moduleRuntime.onTasksReloaded = { tasks -> taskScheduler.reconcileDeclaredTasks(tasks) }
+        moduleRuntime.onWorkerRespawn = {
+            if (securityGuard.isPaused()) {
+                false
+            } else {
+                val cmdMgr = CommandManager(this)
+                val sync = moduleRuntime.store.syncDefaultsOnAppUpdate()
+                val divergedSdk = com.anonymousx97.rei.module.logBundledSyncResult(sync)
+                val ok = pythonHost.bootstrapSdk(divergedSdk)
+                if (ok) {
+                    moduleRuntime.reloadAll(
+                        cmdMgr.getTriggerPrefixes(),
+                        cmdMgr.getClosingTrigger(),
+                        divergedFiles = sync.diverged
+                    )
+                }
+                ok
+            }
+        }
         backendExecutor.execute {
             BackupIo.cleanupTempDir(noBackupFilesDir)
             taskScheduler.warmIndex()
@@ -537,7 +571,7 @@ class ReiApp : Application() {
                     .put("uri", event.contentUri ?: JSONObject.NULL)
                     .toString()
                 eventExecutor.execute {
-                    if (pythonHost.bootstrapSdk(hostBridge)) {
+                    if (pythonHost.bootstrapSdk()) {
                         moduleRuntime.dispatchEvent("*", event.type, payload)
                         securityGuard.getAllowedApps().forEach { pkg ->
                             if (moduleRuntime.hasEventListeners(pkg, event.type)) {
@@ -568,9 +602,25 @@ class ReiApp : Application() {
     internal fun currentManagedRamBytes(): Long =
         currentNonSessionRamBytes() + sessionManager.totalPayloadBytes()
 
+    internal fun softRestartPython(globalPrefixes: List<String>, closingTrigger: String): Boolean {
+        val sync = moduleRuntime.store.syncDefaultsOnAppUpdate()
+        val divergedSdk = com.anonymousx97.rei.module.logBundledSyncResult(sync)
+        val ok = pythonHost.reloadSdk(divergedSdk)
+        moduleRuntime.reloadAll(globalPrefixes, closingTrigger, divergedFiles = sync.diverged)
+        return ok
+    }
+
+    internal fun hardRestartPython(globalPrefixes: List<String>, closingTrigger: String): Boolean {
+        val sync = moduleRuntime.store.syncDefaultsOnAppUpdate()
+        val divergedSdk = com.anonymousx97.rei.module.logBundledSyncResult(sync)
+        val ok = pythonHost.hardRestart(divergedSdk)
+        moduleRuntime.reloadAll(globalPrefixes, closingTrigger, divergedFiles = sync.diverged)
+        return ok
+    }
+
     internal fun evalRepl(code: String): Pair<Boolean, String> {
         moduleRuntime.store.seedAllDefaults()
-        if (!pythonHost.bootstrapSdk(hostBridge)) {
+        if (!pythonHost.bootstrapSdk()) {
             return false to "Python SDK initialization failed"
         }
         return pythonHost.evalRepl(code)

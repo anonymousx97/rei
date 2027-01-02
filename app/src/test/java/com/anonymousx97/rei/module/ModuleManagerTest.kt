@@ -3,7 +3,11 @@ package com.anonymousx97.rei.module
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.anonymousx97.rei.manager.SecurityGuard
-import com.anonymousx97.rei.py.PythonHost
+import com.anonymousx97.rei.py.HostBridge
+import com.anonymousx97.rei.py.PythonWorkerClient
+import com.anonymousx97.rei.mem.MemStore
+import com.anonymousx97.rei.service.ScreenBridge
+import com.anonymousx97.rei.storage.ConfinedStorage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -41,7 +45,18 @@ class ModuleManagerTest {
         guard = SecurityGuard(context)
         guard.setAppAllowed("com.whatsapp", true)
         guard.setAppAllowed("com.example.notes", true)
-        runtime = ModuleRuntime(store, overrides, guard, PythonHost(context))
+        val bridge = HostBridge(
+            guard,
+            ScreenBridge(rootProvider = { null }, globalActionRunner = { false }),
+            MemStore(),
+            ConfinedStorage(tempFolder.newFolder("ext"))
+        )
+        runtime = ModuleRuntime(
+            store,
+            overrides,
+            guard,
+            PythonWorkerClient(context, hostBridgeProvider = { bridge }, isPausedProvider = { guard.isPaused() })
+        )
     }
 
     private fun pyPlugin(
@@ -185,5 +200,40 @@ class ModuleManagerTest {
         )
         assertTrue(conflicts.any { it.source == ConflictSource.BUILT_IN && it.trigger == ".ping" })
         assertTrue(conflicts.any { it.source == ConflictSource.CUSTOM_COMMAND && it.trigger == ".custom" })
+    }
+
+    @Test
+    fun formatsTriggerMapWithoutPrefixAndRelativePathsWithoutPythonDir() {
+        val lines = formatTriggerMapLines(
+            listOf(
+                ModuleCommandMatch("1", "exec-py", "py", ".py", isBuiltin = true, prefix = ".", suffix = "$"),
+                ModuleCommandMatch("2", "now", "now", ".now", isBuiltin = true, prefix = ".", suffix = "$"),
+                ModuleCommandMatch("3", "ping", "ping", ".ping", isBuiltin = true, prefix = ".", suffix = null),
+                ModuleCommandMatch("4", "my-mod", "ask", ".ask", isBuiltin = false, prefix = ".", suffix = null)
+            )
+        )
+        assertEquals(
+            listOf(
+                "Trigger [.]:",
+                "  builtins: ping",
+                "  user: ask (my-mod)",
+                "Trigger [.] ... [$]:",
+                "  builtins: now, py"
+            ),
+            lines
+        )
+
+        val root = File("/data/user/0/com.anonymousx97.rei.pr1/files/python")
+        assertEquals(
+            "sdk/__init__.py",
+            com.anonymousx97.rei.py.PythonHost.formatRelativePath(root, "${root.path}/sdk/__init__.py")
+        )
+        assertEquals(
+            "AssetFinder/app/sdk/__init__.py",
+            com.anonymousx97.rei.py.PythonHost.formatRelativePath(
+                root,
+                "/data/data/com.anonymousx97.rei.pr1/files/chaquopy/AssetFinder/app/sdk/__init__.py"
+            )
+        )
     }
 }

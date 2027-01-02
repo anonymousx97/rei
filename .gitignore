@@ -48,3 +48,4 @@ __pycache__/
 # Local installer
 install_apk.py
 rei.apk
+apks/

@@ -8,10 +8,12 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.anonymousx97.rei.manager.LogBuffer
+import com.anonymousx97.rei.service.OverlayWindowSupport
 import com.anonymousx97.rei.service.PromptStyle
 import com.anonymousx97.rei.service.ScreenBridge
 import com.anonymousx97.rei.service.SnapshotBounds
 import com.anonymousx97.rei.service.SnapshotOptions
+import com.anonymousx97.rei.service.TargetWindowState
 import com.anonymousx97.rei.service.dp
 
 /**
@@ -132,6 +134,71 @@ internal object PromptAnchorResolver {
     fun readWindowBoundsForPackage(service: AccessibilityService, pkg: String?): SnapshotBounds? =
         readApplicationWindowBounds(service, pkg) ?: readActiveRootInfo(service).second
 
+    /**
+     * Inspects all interactive `TYPE_APPLICATION` windows off-thread to tell whether [targetPkg]
+     * is still visible on screen (even if unfocused, e.g. user tapped outside a floating window),
+     * its latest bounds, and whether a higher-layer app window covers it.
+     */
+    fun inspectTargetWindow(service: AccessibilityService, targetPkg: String?): TargetWindowState {
+        if (targetPkg.isNullOrBlank()) {
+            return TargetWindowState(bounds = null, visible = true, focused = true, covered = false, isFloating = false)
+        }
+        val wins = try {
+            service.windows
+        } catch (_: Exception) {
+            return TargetWindowState(bounds = null, visible = false, focused = false, covered = false, isFloating = false)
+        } ?: return TargetWindowState(bounds = null, visible = false, focused = false, covered = false, isFloating = false)
+
+        data class AppWin(val pkg: String?, val bounds: SnapshotBounds, val layer: Int, val focused: Boolean)
+        val appWins = ArrayList<AppWin>(wins.size)
+        val ownPkg = service.packageName
+        for (w in wins) {
+            try {
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val wRoot = w.root
+                val wPkg = try {
+                    wRoot?.packageName?.toString()
+                } finally {
+                    wRoot?.safeRecycle()
+                }
+                if (wPkg == ownPkg) continue
+                val rect = Rect()
+                w.getBoundsInScreen(rect)
+                if (rect.right <= rect.left || rect.bottom <= rect.top) continue
+                appWins.add(
+                    AppWin(
+                        pkg = wPkg,
+                        bounds = SnapshotBounds(rect.left, rect.top, rect.right, rect.bottom),
+                        layer = w.layer,
+                        focused = w.isFocused || w.isActive
+                    )
+                )
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        @Suppress("DEPRECATION")
+                        w.recycle()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        val target = appWins.filter { it.pkg == targetPkg }
+            .maxWithOrNull(compareBy<AppWin>({ it.focused }, { it.layer }))
+            ?: return TargetWindowState(bounds = null, visible = false, focused = false, covered = false, isFloating = false)
+        val higherRects = appWins.filter { it.pkg != targetPkg && it.layer > target.layer }.map { it.bounds }
+        val covered = OverlayWindowSupport.isWindowCoveredByHigherApp(target.bounds, higherRects)
+        val (screenW, screenH) = readDisplaySize(service)
+        return TargetWindowState(
+            bounds = target.bounds,
+            visible = !covered,
+            focused = target.focused,
+            covered = covered,
+            isFloating = PromptStyle.isFloatingWindow(target.bounds, screenW, screenH)
+        )
+    }
+
     private fun readApplicationWindowBounds(service: AccessibilityService, pkg: String?): SnapshotBounds? {
         val wins = try {
             service.windows
@@ -195,7 +262,7 @@ internal object PromptAnchorResolver {
     }
 
     @Suppress("DEPRECATION")
-    private fun readDisplaySize(service: AccessibilityService): Pair<Int, Int> = try {
+    internal fun readDisplaySize(service: AccessibilityService): Pair<Int, Int> = try {
         val wm = service.getSystemService(WindowManager::class.java)
         if (wm == null) {
             val dm = service.resources.displayMetrics

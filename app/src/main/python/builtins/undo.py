@@ -13,8 +13,8 @@ s = sdk.app.session("*")
 
 
 @s.cmd("undo", match="end", auto_clear=False)
-def undo(ctx):
+async def undo(ctx):
     try:
-        ctx.undo(ctx.before)
+        await ctx.undo(ctx.before)
     except SdkError as exc:
         sdk.toast("Nothing to undo" if exc.reason == "empty" else "Could not undo")

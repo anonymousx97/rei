@@ -67,7 +67,7 @@ class SessionActionReceiver : BroadcastReceiver() {
             }
             app.submitReceiverWork(goAsync()) {
                 try {
-                    if (app.pythonHost.bootstrapSdk(app.hostBridge)) {
+                    if (app.pythonHost.bootstrapSdk()) {
                         val raw = app.pythonHost.dispatchNotificationCallback(notifId, eventKind, actionId)
                         if (raw != null && !JSONObject(raw).optBoolean("ok", true)) {
                             LogBuffer.log("Notif", "callback error id=$notifId kind=$eventKind")

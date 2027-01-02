@@ -14,6 +14,12 @@ from . import _state
 from .types import Event
 
 
+def _entry_str(entry: Any) -> str:
+    info = dict(entry.__dict__)
+    info["handler"] = getattr(entry.handler, "__name__", repr(entry.handler))
+    return json.dumps(info, indent=2, ensure_ascii=False, default=str)
+
+
 @dataclass(frozen=True)
 class CommandEntry:
     cmd_id: str
@@ -29,9 +35,7 @@ class CommandEntry:
     doc: str = ""
 
     def __str__(self) -> str:
-        info = dict(self.__dict__)
-        info["handler"] = getattr(self.handler, "__name__", repr(self.handler))
-        return json.dumps(info, indent=2, ensure_ascii=False, default=str)
+        return _entry_str(self)
 
 
 @dataclass(frozen=True)
@@ -42,9 +46,7 @@ class EventEntry:
     handler: Callable[..., Any]
 
     def __str__(self) -> str:
-        info = dict(self.__dict__)
-        info["handler"] = getattr(self.handler, "__name__", repr(self.handler))
-        return json.dumps(info, indent=2, ensure_ascii=False, default=str)
+        return _entry_str(self)
 
 
 _lock = threading.RLock()
@@ -78,6 +80,11 @@ def clear_module(module_id: str) -> None:
         for cid in [k for k, v in _commands.items() if v.module_id == module_id]:
             del _commands[cid]
         _events[:] = [e for e in _events if e.module_id != module_id]
+
+
+def module_ids_for_bucket(is_builtin: bool) -> set[str]:
+    with _lock:
+        return {entry.module_id for entry in _commands.values() if entry.is_builtin == is_builtin}
 
 
 def register_command(
@@ -158,16 +165,17 @@ def build_index(global_prefix: str = ".") -> dict[str, Any]:
     return {"triggers": triggers, "events": events_out}
 
 
-def _invoke_handler(handler: Callable[..., Any], arg: Any) -> Any:
+async def _invoke_callable(handler: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run coroutine/awaitable handlers on the loop; auto-wrap sync callables via asyncio.to_thread."""
     if inspect.iscoroutinefunction(handler):
-        return asyncio.run(handler(arg))
-    result = handler(arg)
-    if inspect.iscoroutine(result):
-        return asyncio.run(result)
+        return await handler(*args, **kwargs)
+    result = await asyncio.to_thread(handler, *args, **kwargs)
+    if inspect.isawaitable(result):
+        return await result
     return result
 
 
-def dispatch_command(cmd_id: str, ctx_json: str) -> str:
+async def dispatch_command(cmd_id: str, ctx_json: str) -> str:
     with _lock:
         entry = _commands.get(cmd_id)
     if entry is None:
@@ -176,7 +184,7 @@ def dispatch_command(cmd_id: str, ctx_json: str) -> str:
     from . import loader
 
     meta = json.loads(ctx_json)
-    ctx_cls = loader.get_context_class(str(meta.get("package") or ""))
+    ctx_cls = await asyncio.to_thread(loader.get_context_class, meta.get("package", ""))
     ctx = ctx_cls(meta=meta, module_id=entry.module_id)
     scope = _state.CallScope(
         owner_id=ctx.id,
@@ -189,7 +197,7 @@ def dispatch_command(cmd_id: str, ctx_json: str) -> str:
 
     try:
         with _state.use_scope(scope, clear_refs=True):
-            returned = _invoke_handler(entry.handler, ctx)
+            returned = await _invoke_callable(entry.handler, ctx)
         return json.dumps(
             {
                 "ok": True,
@@ -198,7 +206,7 @@ def dispatch_command(cmd_id: str, ctx_json: str) -> str:
             },
             ensure_ascii=False,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — return command errors as JSON payload
         return _state.format_error_json(exc, include_err_type=True)
 
 
@@ -207,11 +215,11 @@ def _parse_event_payload(payload_json: str) -> Any:
         return None
     try:
         return json.loads(payload_json)
-    except Exception:
+    except (json.JSONDecodeError, TypeError):
         return payload_json
 
 
-def dispatch_event(package_name: str, event_name: str, payload_json: str) -> str:
+async def dispatch_event(package_name: str, event_name: str, payload_json: str) -> str:
     with _lock:
         targets = [
             e
@@ -237,8 +245,8 @@ def dispatch_event(package_name: str, event_name: str, payload_json: str) -> str
         )
         try:
             with _state.use_scope(scope, clear_refs=True):
-                _invoke_handler(entry.handler, event_obj)
-        except Exception as exc:
+                await _invoke_callable(entry.handler, event_obj)
+        except Exception as exc:  # noqa: BLE001 — isolate failing event handlers
             errors.append(
                 {
                     "module_id": entry.module_id,

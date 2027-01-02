@@ -6,7 +6,7 @@ object ModuleLimits {
     const val MAX_MODULES = 50
     const val MAX_FILE_BYTES = 2 * 1024 * 1024
     const val MAX_AUTO_PAUSE_ERRORS = 3
-    const val MAX_ERROR_TRACE_CHARS = 2_000
+    const val MAX_ERROR_TRACE_CHARS = 16_000
 
     const val MAX_ID_LENGTH = 64
     const val MAX_NAME_LENGTH = 80

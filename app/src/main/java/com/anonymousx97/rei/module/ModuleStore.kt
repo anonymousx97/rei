@@ -1,11 +1,13 @@
 package com.anonymousx97.rei.module
 
+import com.anonymousx97.rei.manager.LogBuffer
 import com.anonymousx97.rei.mem.readStreamBoundedBytes
 import com.anonymousx97.rei.session.sha256Hex
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.zip.ZipInputStream
 
 sealed class ModuleInstallResult {
     data class Success(val config: ModuleConfig) : ModuleInstallResult()
@@ -26,8 +28,37 @@ data class StoredAdapterRecord(
 
 data class BundledSyncResult(
     val updated: List<String>,
-    val diverged: List<String>
+    val diverged: List<String>,
+    val created: List<String> = emptyList(),
+    val overwrittenNoBaseline: List<String> = emptyList(),
+    val missingResources: List<String> = emptyList()
 )
+
+internal fun logBundledSyncResult(sync: BundledSyncResult): List<String> {
+    if (sync.missingResources.isNotEmpty()) {
+        LogBuffer.log(
+            "Modules",
+            "missing bundled APK resource(s) (${sync.missingResources.size}): ${sync.missingResources.joinToString(",")}"
+        )
+    }
+    if (sync.created.isNotEmpty()) {
+        LogBuffer.log("Modules", "seeded ${sync.created.size} missing bundled file(s): ${sync.created.joinToString(",")}")
+    }
+    if (sync.updated.isNotEmpty()) {
+        LogBuffer.log("Modules", "updated ${sync.updated.size} unmodified bundled file(s): ${sync.updated.joinToString(",")}")
+    }
+    if (sync.overwrittenNoBaseline.isNotEmpty()) {
+        LogBuffer.log(
+            "Modules",
+            "overwrote ${sync.overwrittenNoBaseline.size} bundled file(s) (no baseline hash in .bundled_hashes.json): ${sync.overwrittenNoBaseline.joinToString(",")}"
+        )
+    }
+    if (sync.diverged.isNotEmpty()) {
+        // Log only; never spawn TYPE_ACCESSIBILITY_OVERLAY during activity launch/reconnect.
+        LogBuffer.log("Modules", "diverged local edits kept (${sync.diverged.size}): ${sync.diverged.joinToString(",")}")
+    }
+    return sync.diverged.filter { it.startsWith("${ModuleStore.SDK_DIR}/") }
+}
 
 /**
  * Manages flat `.py` files under `filesDir/python/` (`sdk/`, `builtins/`, `plugins/`, `adapters/`,
@@ -57,8 +88,10 @@ class ModuleStore(val pythonRoot: File) {
             "errors.py",
             "jobs.py",
             "loader.py",
+            "log.py",
             "media.py",
             "notifications.py",
+            "overlay.py",
             "screen.py",
             "storage.py",
             "types.py"
@@ -107,8 +140,11 @@ class ModuleStore(val pythonRoot: File) {
         val hashesFile = File(pythonRoot, ".bundled_hashes.json")
         val prevHashes = readHashesMap(hashesFile)
         val nextHashes = HashMap(prevHashes)
+        val created = ArrayList<String>()
         val updated = ArrayList<String>()
+        val overwrittenNoBaseline = ArrayList<String>()
         val diverged = ArrayList<String>()
+        val missingResources = ArrayList<String>()
 
         val groups = listOf(
             Triple(SDK_DIR, sdkRoot, SDK_FILES.associateWith { "/sdk/$it" }),
@@ -118,15 +154,18 @@ class ModuleStore(val pythonRoot: File) {
 
         for ((dirName, dir, mapping) in groups) {
             for ((fileName, resourcePath) in mapping) {
-                val apkBytes = ModuleStore::class.java.getResourceAsStream(resourcePath)?.use { it.readBytes() }
-                    ?: continue
-                val apkHash = sha256Hex(apkBytes)
                 val relKey = "$dirName/$fileName"
+                val apkBytes = readBundledBytes(resourcePath)
+                if (apkBytes == null) {
+                    missingResources.add(relKey)
+                    continue
+                }
+                val apkHash = sha256Hex(apkBytes)
                 val target = File(dir, fileName)
                 if (!target.isFile) {
                     if (writeTextConfined(dir, target, apkBytes) == null) {
                         nextHashes[relKey] = apkHash
-                        updated.add(relKey)
+                        created.add(relKey)
                     }
                     continue
                 }
@@ -137,7 +176,12 @@ class ModuleStore(val pythonRoot: File) {
                     continue
                 }
                 val prevHash = prevHashes[relKey]
-                if (prevHash == null || diskHash == prevHash) {
+                if (prevHash == null) {
+                    if (writeTextConfined(dir, target, apkBytes) == null) {
+                        nextHashes[relKey] = apkHash
+                        overwrittenNoBaseline.add(relKey)
+                    }
+                } else if (diskHash == prevHash) {
                     if (writeTextConfined(dir, target, apkBytes) == null) {
                         nextHashes[relKey] = apkHash
                         updated.add(relKey)
@@ -149,7 +193,13 @@ class ModuleStore(val pythonRoot: File) {
         }
 
         writeHashesMap(hashesFile, nextHashes)
-        BundledSyncResult(updated = updated, diverged = diverged)
+        BundledSyncResult(
+            updated = updated,
+            diverged = diverged,
+            created = created,
+            overwrittenNoBaseline = overwrittenNoBaseline,
+            missingResources = missingResources
+        )
     }
 
     internal fun bundledResourceMap(): Map<String, String> = LinkedHashMap<String, String>().apply {
@@ -164,8 +214,7 @@ class ModuleStore(val pythonRoot: File) {
 
     internal fun computeApkBundledHash(relPath: String): String? {
         val resourcePath = bundledResourceMap()[relPath] ?: return null
-        val bytes = ModuleStore::class.java.getResourceAsStream(resourcePath)?.use { it.readBytes() }
-            ?: return null
+        val bytes = readBundledBytes(resourcePath) ?: return null
         return sha256Hex(bytes)
     }
 
@@ -397,9 +446,24 @@ class ModuleStore(val pythonRoot: File) {
         }
     }
 
+    private fun readBundledBytes(resourcePath: String): ByteArray? {
+        ModuleStore::class.java.getResourceAsStream(resourcePath)?.use { return it.readBytes() }
+        val entryName = resourcePath.removePrefix("/")
+        val zipStream = ModuleStore::class.java.getResourceAsStream("/rei_bundled_py.zip") ?: return null
+        return zipStream.use { stream ->
+            ZipInputStream(stream).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    if (entry.name == entryName) return@use zis.readBytes()
+                    zis.closeEntry()
+                }
+                null
+            }
+        }
+    }
+
     private fun resetFileFromResourceLocked(dir: File, fileName: String, resourcePath: String): Boolean {
-        val bytes = ModuleStore::class.java.getResourceAsStream(resourcePath)?.use { it.readBytes() }
-            ?: return false
+        val bytes = readBundledBytes(resourcePath) ?: return false
         return writeTextConfined(dir, File(dir, fileName), bytes) == null
     }
 

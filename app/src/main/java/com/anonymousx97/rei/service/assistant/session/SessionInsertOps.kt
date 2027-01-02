@@ -5,6 +5,7 @@ import android.view.HapticFeedbackConstants
 import com.anonymousx97.rei.R
 import com.anonymousx97.rei.manager.LogBuffer
 import com.anonymousx97.rei.service.ContextOverlay
+import com.anonymousx97.rei.service.assistant.PromptAnchorResolver
 import com.anonymousx97.rei.service.assistant.safeRecycle
 import com.anonymousx97.rei.session.BotSession
 import com.anonymousx97.rei.session.CapturedContext
@@ -110,8 +111,9 @@ internal class SessionInsertOps(private val ctx: SessionContextOps) {
         var contextLost = false
         val outcome: InsertOutcome
         val insertDeadlineMs = SystemClock.elapsedRealtime() + ContextOverlay.WATCHDOG_MS
+        val overlayAnchor = PromptAnchorResolver.resolve(ctx.service, ctx.screenBridge, null, liveSession.originPackage)
         withContext(Dispatchers.Main) {
-            ctx.contextOverlay.show(ctx.service.getString(R.string.overlay_finding_context))
+            ctx.contextOverlay.show(ctx.service.getString(R.string.overlay_finding_context), overlayAnchor)
         }
         try {
             if (!liveSession.replyMetaJson.isNullOrBlank()) {
@@ -151,7 +153,7 @@ internal class SessionInsertOps(private val ctx: SessionContextOps) {
                 ctx.sessionManager.discard(liveSession.id)
                 SessionNotificationHelper.cancel(ctx.service.applicationContext, liveSession.notificationId)
                 ctx.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                ctx.statsManager.recordUsage(liveSession.trigger)
+                ctx.statsManager.recordUsage(liveSession.commandName)
                 if (partialCount != null) ctx.showToast(ctx.service.getString(R.string.toast_fg_partial, partialCount))
                 else replyWarningRes?.let { ctx.showToast(ctx.service.getString(it)) }
             }
@@ -266,7 +268,8 @@ internal class SessionInsertOps(private val ctx: SessionContextOps) {
 
         if (!session.replyMetaJson.isNullOrBlank()) {
             val budgetMs = minOf(ctx.getModuleReplyLookupMaxMs(moduleId), SessionContextOps.MAX_REPLY_SCROLL_BUDGET_MS)
-            withContext(Dispatchers.Main) { ctx.contextOverlay.show(ctx.service.getString(R.string.overlay_finding_context)) }
+            val overlayAnchor = PromptAnchorResolver.resolve(ctx.service, ctx.screenBridge, null, session.originPackage)
+            withContext(Dispatchers.Main) { ctx.contextOverlay.show(ctx.service.getString(R.string.overlay_finding_context), overlayAnchor) }
             val tag = try {
                 ctx.appAdapterHost.beforeInsert(session, budgetMs)
             } finally {
@@ -308,7 +311,7 @@ internal class SessionInsertOps(private val ctx: SessionContextOps) {
         }
         if (wrote) {
             ctx.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            ctx.statsManager.recordUsage(session.trigger)
+            ctx.statsManager.recordUsage(session.commandName)
             if (markDone) ctx.markLiveSessionDone(sessionId, live)
             true to null
         } else {

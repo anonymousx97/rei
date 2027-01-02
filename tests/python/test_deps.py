@@ -5,7 +5,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-import sdk.deps as deps
+from sdk import deps
 
 
 def _make_wheel_bytes(files: dict[str, bytes]) -> bytes:

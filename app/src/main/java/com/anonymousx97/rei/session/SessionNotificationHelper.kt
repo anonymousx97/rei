@@ -15,6 +15,7 @@ import com.anonymousx97.rei.R
 import com.anonymousx97.rei.manager.LogBuffer
 import com.anonymousx97.rei.service.PromptStyle
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Posts silent (`IMPORTANCE_LOW`, non-floating) per-session notifications when a module command
@@ -50,6 +51,9 @@ internal object SessionNotificationHelper {
     private const val CUSTOM_REQUEST_CODE_BASE = 200_000
     private const val CUSTOM_REQUEST_CODE_STRIDE = 8
     private const val MAX_CUSTOM_BUTTONS = 3
+    private const val CUSTOM_NOTIFICATION_TAG = "custom"
+    private const val INITIAL_CUSTOM_NOTIFICATION_ID = 50_000
+    private val nextCustomNotifId = AtomicInteger(INITIAL_CUSTOM_NOTIFICATION_ID)
 
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -241,12 +245,12 @@ internal object SessionNotificationHelper {
         cancel(context, DUMP_HELPER_NOTIFICATION_ID)
     }
 
-    fun showCustom(context: Context, specJson: String): Boolean {
+    fun showCustom(context: Context, specJson: String): Int? {
         val appContext = context.applicationContext
         return try {
             val spec = JSONObject(specJson)
-            val notifId = spec.optInt("id", -1)
-            if (notifId <= 0) return false
+            val requestedId = spec.optInt("id", 0)
+            val notifId = if (requestedId > 0) requestedId else nextCustomNotifId.getAndIncrement()
             val title = spec.optString("title", "")
             val body = spec.optString("body", "")
             val subText = if (spec.isNull("sub_text")) null else spec.optString("sub_text", "").takeIf { it.isNotEmpty() }
@@ -261,7 +265,7 @@ internal object SessionNotificationHelper {
             val nmCompat = NotificationManagerCompat.from(appContext)
             if (!nmCompat.areNotificationsEnabled()) {
                 LogBuffer.log("Notif", "notifications disabled (id=$notifId)")
-                return false
+                return null
             }
 
             val channelId = if (silent) CHANNEL_ID else CHANNEL_CUSTOM_ALERT_ID
@@ -317,13 +321,20 @@ internal object SessionNotificationHelper {
                     )
                 }
             }
-            nmCompat.notify(notifId, builder.build())
-            true
+            nmCompat.notify(CUSTOM_NOTIFICATION_TAG, notifId, builder.build())
+            notifId
         } catch (_: SecurityException) {
-            false
+            null
         } catch (e: Exception) {
             LogBuffer.log("Notif", "custom notification failed (${e.javaClass.simpleName})")
-            false
+            null
+        }
+    }
+
+    fun cancelCustom(context: Context, notificationId: Int) {
+        try {
+            NotificationManagerCompat.from(context.applicationContext).cancel(CUSTOM_NOTIFICATION_TAG, notificationId)
+        } catch (_: Exception) {
         }
     }
 

@@ -97,7 +97,7 @@ internal object Dialog {
         val maxScrW0 = maxScreenWidthPx(context, hostW0)
         val validInput0 = if (ignoreSpan) null else validSpan(prompt.resolvedInputSpan, maxScrW0)
         val validWin0 = if (ignoreSpan) null else validSpan(prompt.resolvedWindowBounds, maxScrW0)
-        val targetBounds0 = pickDockedTargetBounds(validInput0, validWin0, hostW0)
+        val targetBounds0 = PromptStyle.pickDockedTargetBounds(validInput0, validWin0, hostW0)
 
         LogBuffer.log(
             "IME",
@@ -174,7 +174,7 @@ internal object Dialog {
             host.getLocationOnScreen(hostLoc)
             val maxScrW = maxScreenWidthPx(context, hostW)
             val bounds = if (ignoreSpan) null else {
-                pickDockedTargetBounds(
+                PromptStyle.pickDockedTargetBounds(
                     validSpan(prompt.resolvedInputSpan, maxScrW),
                     validSpan(prompt.resolvedWindowBounds, maxScrW),
                     hostW
@@ -459,18 +459,6 @@ internal object Dialog {
             fallbackMaxWidthPx = hostWidthPx
         )
         return PromptStyle.snapSpanIfNearFullWidth(span, hostWidthPx)
-    }
-
-    /** Prefers a dedicated narrower pane window (e.g. `[1024..2560]` on two-pane tablets) over a partial composer span. */
-    private fun pickDockedTargetBounds(
-        input: SnapshotBounds?,
-        window: SnapshotBounds?,
-        hostWidthPx: Int
-    ): SnapshotBounds? {
-        if (window != null && (window.right - window.left) < hostWidthPx * 0.90f) {
-            return window
-        }
-        return input ?: window
     }
 
     internal fun maxScreenWidthPx(context: Context, hostWidthPx: Int): Int {

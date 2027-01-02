@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -49,13 +50,13 @@ COMMANDS = ["ok"]
 import sdk
 s = sdk.app.session("*")
 @s.cmd("ok")
-def ok(ctx):
-    ctx.insert("ok")
+async def ok(ctx):
+    await ctx.insert("ok")
 """.lstrip(),
         encoding="utf-8",
     )
 
-    res = json.loads(loader.reload_all("."))
+    res = json.loads(asyncio.run(loader.reload_all(".")))
     assert res["ok"] is True
     plugin_ids = [p["id"] for p in res["plugins"]]
     assert "ok_plugin" in plugin_ids

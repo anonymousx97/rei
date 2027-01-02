@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import pytest
+import asyncio
 
+import pytest
 from sdk import errors
 from sdk.context import Context
 
@@ -39,28 +40,34 @@ def test_raise_for_error_maps_all_kotlin_codes(code: str, expected_cls: type[err
 
 
 def test_ctx_invoke_always_raises_sdk_errors(fake_bridge):
-    ctx = Context(meta={"id": "s1", "cmd": "hi", "package": "com.whatsapp", "chat": {"key": "k1"}}, module_id="m1")
+    async def _run():
+        ctx = Context(meta={"id": "s1", "cmd": "hi", "package": "com.whatsapp", "chat": {"key": "k1"}}, module_id="m1")
 
-    fake_bridge.next_responses["ctxInsert"] = fake_bridge._err("context_mismatch", "deferred")
-    with pytest.raises(errors.ContextMismatch):
-        ctx.insert("hello")
+        fake_bridge.next_responses["ctxInsert"] = fake_bridge._err("context_mismatch", "deferred")
+        with pytest.raises(errors.ContextMismatch):
+            await ctx.insert("hello")
 
-    fake_bridge.next_responses["ctxSend"] = fake_bridge._err("send_not_enabled", "disabled")
-    with pytest.raises(errors.SendNotEnabled):
-        ctx.send("hello")
+        fake_bridge.next_responses["ctxSend"] = fake_bridge._err("send_not_enabled", "disabled")
+        with pytest.raises(errors.SendNotEnabled):
+            await ctx.send("hello")
 
-    fake_bridge.paused = True
-    with pytest.raises(errors.ServicePaused):
-        ctx.insert("blocked")
+        fake_bridge.paused = True
+        with pytest.raises(errors.ServicePaused):
+            await ctx.insert("blocked")
+
+    asyncio.run(_run())
 
 
 def test_base_context_app_hooks_raise_adapter_error(fake_bridge):
-    ctx = Context(meta={"id": "s2", "cmd": "hi", "package": "com.unknown.app"}, module_id="m1")
-    with pytest.raises(errors.AdapterError):
-        ctx.read_messages()
-    with pytest.raises(errors.AdapterError):
-        ctx.scroll()
-    with pytest.raises(errors.AdapterError):
-        ctx.find_messages("abc")
-    with pytest.raises(errors.AdapterError):
-        ctx.reply_to(ctx.message, "hi")
+    async def _run():
+        ctx = Context(meta={"id": "s2", "cmd": "hi", "package": "com.unknown.app"}, module_id="m1")
+        with pytest.raises(errors.AdapterError):
+            await ctx.read_messages()
+        with pytest.raises(errors.AdapterError):
+            ctx.scroll()
+        with pytest.raises(errors.AdapterError):
+            ctx.find_messages("abc")
+        with pytest.raises(errors.AdapterError):
+            await ctx.reply_to(ctx.message, "hi")
+
+    asyncio.run(_run())

@@ -16,7 +16,7 @@ from sdk.errors import SendRejected
 s = sdk.app.session("*")
 
 
-def _run_localized(code: str, ctx):
+async def _run_localized(code: str, ctx):
     body_code = code
     try:
         compile(code, "<exec>", "eval")
@@ -28,7 +28,7 @@ def _run_localized(code: str, ctx):
     ns = {"sdk": sdk, "ctx": ctx}
     local_defs = {}
     exec(
-        "def __exec(sdk, ctx):\n"
+        "async def __exec(sdk, ctx):\n"
         "    m = ctx.message\n"
         "    r = ctx.reply_to_message\n"
         "    c = ctx.chat\n"
@@ -39,30 +39,31 @@ def _run_localized(code: str, ctx):
         ns,
         local_defs,
     )
-    return local_defs["__exec"](sdk, ctx)
+    return await local_defs["__exec"](sdk, ctx)
 
 
 @s.cmd("py", suffix="$", match="start")
-def exec_py(ctx):
+async def exec_py(ctx):
     silent = "-s" in ctx.flags
     code = (ctx.filtered if silent else ctx.input).replace("\u00a0", " ").strip()
 
     if not code:
-        ctx.insert("exec nothing given")
+        await ctx.insert("exec nothing given")
         return
 
     buf = io.StringIO()
     rejected = False
     result_text = ""
-    with ctx.working("executing"), redirect_stdout(buf), redirect_stderr(buf):
-        try:
-            value = _run_localized(code, ctx)
-            if value is not None:
-                result_text = repr(value)
-        except SendRejected:
-            rejected = True
-        except Exception:
-            result_text = traceback.format_exc().strip()
+    async with ctx.display():
+        with redirect_stdout(buf), redirect_stderr(buf):
+            try:
+                value = await _run_localized(code, ctx)
+                if value is not None:
+                    result_text = repr(value)
+            except SendRejected:
+                rejected = True
+            except Exception:  # noqa: BLE001 — user snippet errors are returned in output
+                result_text = traceback.format_exc().strip()
 
     stdout_text = buf.getvalue().strip()
     body = "\n\n".join(part for part in (stdout_text, result_text) if part).strip()
@@ -71,18 +72,12 @@ def exec_py(ctx):
         # Kotlin already saved the real draft text to the deferred notification.
         return
 
-    if ctx.acted:
+    if ctx.acted or silent:
         if body:
-            ctx.insert(body)
-        return
-
-    if not body and silent:
-        return
-    if silent:
-        ctx.insert(body)
+            await ctx.insert(body)
         return
 
     parts = [f"```python\n{code}\n```"]
     if body:
         parts.append(f"```\n{body}\n```")
-    ctx.insert("\n".join(parts))
+    await ctx.insert("\n".join(parts))

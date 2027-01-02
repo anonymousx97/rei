@@ -117,43 +117,34 @@ class DependencyError(SdkError):
     code = "dependency_error"
 
 
+_ERROR_CLASSES: tuple[type[SdkError], ...] = (
+    ServicePaused,
+    AppNotAllowed,
+    SendNotEnabled,
+    SendRejected,
+    PasswordFieldBlocked,
+    StoragePermissionError,
+    PathDenied,
+    ContextMismatch,
+    SessionExpired,
+    InputChanged,
+    ReplyAttachFailed,
+    WindowUnavailable,
+    ActionFailed,
+    WaitTimeout,
+    ScreenshotError,
+    MemNotFound,
+    QuotaExceeded,
+    AdapterError,
+    DependencyError,
+)
+
 ERROR_MAP: dict[str, type[SdkError]] = {
-    "paused": ServicePaused,
+    **{cls.code: cls for cls in _ERROR_CLASSES},
     "service_disconnected": ServicePaused,
-    "app_not_allowed": AppNotAllowed,
-    "send_not_enabled": SendNotEnabled,
-    "send_rejected": SendRejected,
-    "password_field": PasswordFieldBlocked,
-    "storage_permission": StoragePermissionError,
-    "path_denied": PathDenied,
-    "context_mismatch": ContextMismatch,
-    "session_expired": SessionExpired,
-    "input_changed": InputChanged,
-    "reply_attach_failed": ReplyAttachFailed,
-    "window_unavailable": WindowUnavailable,
-    "action_failed": ActionFailed,
     "main_thread": ActionFailed,
     "invalid_args": ActionFailed,
-    "wait_timeout": WaitTimeout,
-    "screenshot_error": ScreenshotError,
-    "mem_not_found": MemNotFound,
-    "quota_exceeded": QuotaExceeded,
-    "adapter_error": AdapterError,
-    "dependency_error": DependencyError,
 }
-
-HARD_PERMISSION_CODES = frozenset(
-    {
-        "paused",
-        "service_disconnected",
-        "app_not_allowed",
-        "send_not_enabled",
-        "send_rejected",
-        "password_field",
-        "storage_permission",
-        "path_denied",
-    }
-)
 
 
 def make_error(

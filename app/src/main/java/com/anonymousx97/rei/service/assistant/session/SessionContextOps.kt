@@ -15,7 +15,9 @@ import com.anonymousx97.rei.module.ModuleRuntime
 import com.anonymousx97.rei.py.HostBridge
 import com.anonymousx97.rei.service.ContextOverlay
 import com.anonymousx97.rei.service.FloatingPillOverlay
+import com.anonymousx97.rei.service.LeaseWatchdog
 import com.anonymousx97.rei.service.PromptOverlay
+import com.anonymousx97.rei.service.overlay.PluginOverlayHost
 import com.anonymousx97.rei.service.ScreenBridge
 import com.anonymousx97.rei.service.ScreenSnapshot
 import com.anonymousx97.rei.service.SnapshotBounds
@@ -71,6 +73,8 @@ internal class SessionContextOps(
     val contextOverlay: ContextOverlay,
     val promptOverlay: PromptOverlay,
     val floatingPillOverlay: FloatingPillOverlay,
+    val pluginOverlayHost: PluginOverlayHost,
+    val leaseWatchdog: LeaseWatchdog,
     val isDestroyed: () -> Boolean,
     val showToast: suspend (String) -> Unit,
     val performHapticFeedback: (Int) -> Unit,
@@ -91,11 +95,19 @@ internal class SessionContextOps(
     fun getModuleReplyLookupMaxMs(moduleId: String): Long =
         ModuleLimits.DEFAULT_REPLY_LOOKUP_MAX_MS
 
-    fun captureAdapterData(packageName: String?, moduleId: String?): ChatSnapshotData {
+    fun captureAdapterData(
+        packageName: String?,
+        moduleId: String?,
+        preCaptured: ScreenSnapshot? = null
+    ): ChatSnapshotData {
         if (packageName.isNullOrBlank()) {
             return ChatSnapshotData(CapturedContext(ChatFingerprint.generic("")))
         }
-        return appAdapterHost.captureContext(packageName = packageName, moduleId = moduleId)
+        return appAdapterHost.captureContext(
+            packageName = packageName,
+            moduleId = moduleId,
+            preCaptured = preCaptured
+        )
     }
 
     fun capturePassiveContext(packageName: String?, moduleId: String?): CapturedContext =
@@ -192,7 +204,6 @@ internal class SessionContextOps(
             .put("cmd", match.commandName)
             .put("prefix", match.prefix)
             .put("suffix", match.suffix ?: JSONObject.NULL)
-            .put("trigger", match.trigger)
             .put("text", argsText)
             .put("raw", rawText)
             .put("before", before)
@@ -272,7 +283,7 @@ internal class SessionContextOps(
 
     fun markLiveSessionDone(sessionId: String, live: SessionLiveState?) {
         live?.markedDone?.set(true)
-        floatingPillOverlay.dismissWorking(sessionId)
+        floatingPillOverlay.dismissDisplay(sessionId)
     }
 
     fun cancelActiveInsertJobs() {

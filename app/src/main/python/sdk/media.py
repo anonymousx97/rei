@@ -7,22 +7,37 @@ from . import _state
 from .types import MemEntry
 
 
+def _compact(items: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in items.items() if v is not None and v != ""}
+
+
+async def _render_spec(spec: dict[str, Any], action: str) -> dict[str, Any]:
+    scope = _state.get_scope()
+    data = await _state.invoke(
+        "memRenderCard",
+        scope.module_id,
+        json.dumps(spec, ensure_ascii=False),
+        action=action,
+    )
+    return data if isinstance(data, dict) else {}
+
+
 class MemClient:
-    def info(self, mem_id: str) -> MemEntry:
-        data = _state.call_json("memInfo", mem_id, action="mem.info")
+    async def info(self, mem_id: str) -> MemEntry:
+        data = await _state.invoke("memInfo", mem_id, action="mem.info")
         return MemEntry.from_dict(data if isinstance(data, dict) else {"id": mem_id})
 
-    def list(self) -> list[MemEntry]:
-        raw = _state.call_json("memList", action="mem.list") or []
+    async def list(self) -> list[MemEntry]:
+        raw = await _state.invoke("memList", action="mem.list") or []
         return [MemEntry.from_dict(item) for item in raw if isinstance(item, dict)]
 
-    def delete(self, mem_id: str) -> bool:
-        return bool(_state.call_json("memDelete", mem_id, action="mem.delete"))
+    async def delete(self, mem_id: str) -> bool:
+        return bool(await _state.invoke("memDelete", mem_id, action="mem.delete"))
 
-    def share_uri(self, mem_id: str, target_package: str | None = None) -> str:
+    async def share_uri(self, mem_id: str, target_package: str | None = None) -> str:
         scope = _state.get_scope()
         return str(
-            _state.call_json(
+            await _state.invoke(
                 "memShareUri",
                 scope.module_id,
                 mem_id,
@@ -31,7 +46,7 @@ class MemClient:
             )
         )
 
-    def share(
+    async def share(
         self,
         mem_id: str,
         target_package: str | None = None,
@@ -40,7 +55,7 @@ class MemClient:
         """Launch ACTION_SEND with a RAM-only MemStore entry and optional caption."""
         scope = _state.get_scope()
         return bool(
-            _state.call_json(
+            await _state.invoke(
                 "memShareIntent",
                 scope.module_id,
                 mem_id,
@@ -50,7 +65,7 @@ class MemClient:
             )
         )
 
-    def render_card(
+    async def render_card(
         self,
         title: str,
         subtitle: str = "",
@@ -71,49 +86,34 @@ class MemClient:
         mime_type: str | None = None,
         max_bytes: int = 0,
     ) -> dict[str, Any]:
-        """Render a generic RAM card (JPEG or WebP, optional square fit) from a JSON spec."""
-        scope = _state.get_scope()
-        fmt = str(format or "jpeg").lower()
+        """Render a generic RAM card (JPEG, PNG, or WebP, optional square fit) from a JSON spec."""
+        fmt = (format or "jpeg").lower()
         spec: dict[str, Any] = {
-            "title": str(title),
-            "subtitle": str(subtitle),
-            "quality": int(quality),
+            "title": title,
+            "subtitle": subtitle,
+            "quality": quality,
             "format": fmt,
-            "display_name": str(display_name) if display_name else ("card.webp" if fmt == "webp" else "card.jpg"),
+            **_compact(
+                {
+                    "display_name": display_name,
+                    "fit_square": fit_square,
+                    "mime_type": mime_type,
+                    "max_bytes": max_bytes if max_bytes > 0 else None,
+                    "meta": meta,
+                    "badge": badge,
+                    "progress": progress,
+                    "total": total,
+                    "time_left": time_left,
+                    "time_right": time_right,
+                    "art_mem_id": art_mem_id,
+                    "icon_mem_id": icon_mem_id,
+                    "fallback_glyph": fallback_glyph,
+                }
+            ),
         }
-        if fit_square:
-            spec["fit_square"] = int(fit_square)
-        if mime_type:
-            spec["mime_type"] = str(mime_type)
-        if max_bytes > 0:
-            spec["max_bytes"] = int(max_bytes)
-        if meta is not None:
-            spec["meta"] = str(meta)
-        if badge is not None:
-            spec["badge"] = str(badge)
-        if progress is not None:
-            spec["progress"] = float(progress)
-        if total is not None:
-            spec["total"] = float(total)
-        if time_left is not None:
-            spec["time_left"] = str(time_left)
-        if time_right is not None:
-            spec["time_right"] = str(time_right)
-        if art_mem_id:
-            spec["art_mem_id"] = str(art_mem_id)
-        if icon_mem_id:
-            spec["icon_mem_id"] = str(icon_mem_id)
-        if fallback_glyph:
-            spec["fallback_glyph"] = str(fallback_glyph)
-        data = _state.call_json(
-            "memRenderCard",
-            scope.module_id,
-            json.dumps(spec, ensure_ascii=False),
-            action="mem.render_card",
-        )
-        return data if isinstance(data, dict) else {}
+        return await _render_spec(spec, "mem.render_card")
 
-    def render_layers(
+    async def render_layers(
         self,
         layers: list[dict[str, Any]],
         *,
@@ -131,42 +131,34 @@ class MemClient:
         max_bytes: int = 0,
     ) -> dict[str, Any]:
         """Render a custom multi-layer card from pure Python bounds/style dicts (no APK rebuild)."""
-        scope = _state.get_scope()
-        fmt = str(format or "webp").lower()
+        fmt = (format or "webp").lower()
         spec: dict[str, Any] = {
             "layers": layers,
-            "width": int(width),
-            "height": int(height),
-            "radius": float(radius),
+            "width": width,
+            "height": height,
+            "radius": radius,
             "format": fmt,
-            "quality": int(quality),
-            "display_name": str(display_name) if display_name else ("card.webp" if fmt == "webp" else "card.jpg"),
+            "quality": quality,
+            **_compact(
+                {
+                    "display_name": display_name,
+                    "bg": bg,
+                    "stroke": stroke,
+                    "stroke_w": stroke_w if stroke else None,
+                    "dominant_from": dominant_from,
+                    "mime_type": mime_type,
+                    "max_bytes": max_bytes if max_bytes > 0 else None,
+                }
+            ),
         }
-        if bg:
-            spec["bg"] = str(bg)
-        if stroke:
-            spec["stroke"] = str(stroke)
-            spec["stroke_w"] = float(stroke_w)
-        if dominant_from:
-            spec["dominant_from"] = str(dominant_from)
-        if mime_type:
-            spec["mime_type"] = str(mime_type)
-        if max_bytes > 0:
-            spec["max_bytes"] = int(max_bytes)
-        data = _state.call_json(
-            "memRenderCard",
-            scope.module_id,
-            json.dumps(spec, ensure_ascii=False),
-            action="mem.render_layers",
-        )
-        return data if isinstance(data, dict) else {}
+        return await _render_spec(spec, "mem.render_layers")
 
 
 class ClipboardClient:
-    def set(self, text: str) -> bool:
+    async def set(self, text: str) -> bool:
         scope = _state.get_scope()
         return bool(
-            _state.call_json(
+            await _state.invoke(
                 "clipboardSet",
                 scope.module_id,
                 scope.session_id,
@@ -175,8 +167,8 @@ class ClipboardClient:
             )
         )
 
-    def last(self) -> str | None:
-        return _state.call_json("clipboardLast", action="clipboard.last")
+    async def last(self) -> str | None:
+        return await _state.invoke("clipboardLast", action="clipboard.last")
 
 
 mem = MemClient()
@@ -186,17 +178,17 @@ clipboard = ClipboardClient()
 def toast(message: Any) -> None:
     text = str(message)
     if text:
-        _state.get_bridge().toast(text)
+        _state.invoke_nowait("toast", text)
 
 
-def jobs_summary() -> str:
-    return str(_state.call_json("jobsSummary", action="sessions.summary") or "No active jobs")
+async def jobs_summary() -> str:
+    return str(await _state.invoke("jobsSummary", action="sessions.summary") or "No active jobs")
 
 
-def now_playing(include_art: bool = False) -> dict[str, Any] | None:
+async def now_playing(include_art: bool = False) -> dict[str, Any] | None:
     """Read raw active media metadata (and optional MemStore art/icon handles)."""
     scope = _state.get_scope()
-    data = _state.call_json(
+    data = await _state.invoke(
         "nowPlaying",
         scope.module_id,
         bool(include_art),
@@ -205,7 +197,7 @@ def now_playing(include_art: bool = False) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def commit_media(
+async def commit_media(
     mem_id: str,
     mime_type: str = "image/webp.wasticker",
     target_package: str | None = None,
@@ -213,7 +205,7 @@ def commit_media(
 ) -> dict[str, Any]:
     """Swap to the headless Media IME, commit a MemStore URI via commitContent(), and revert."""
     scope = _state.get_scope()
-    data = _state.call_json(
+    data = await _state.invoke(
         "imeCommitMedia",
         scope.module_id,
         str(mem_id),

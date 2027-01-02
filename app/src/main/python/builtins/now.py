@@ -6,208 +6,281 @@ DESCRIPTION = "Insert track info (.now$), insert card image (.now -img$), or sen
 ENABLED = True
 COMMANDS = ["now"]
 
+from dataclasses import dataclass
+
 import sdk
 from sdk.errors import PermissionDenied, SdkError
 
 s = sdk.app.session("*")
 
+SIZE = 512
+PAD = 32
+CONTENT_W = SIZE - PAD * 2
+
 
 def _fmt_time(ms: int) -> str:
-    total = max(0, int(ms or 0) // 1000)
+    total = max(0, ms // 1000)
     h, rem = divmod(total, 3600)
     m, sec = divmod(rem, 60)
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
 
-def _format_caption(info: dict) -> str:
-    title = (info.get("title") or "").strip()
-    artist = (info.get("artist") or "").strip()
-    pos = int(info.get("position_ms") or 0)
-    dur = int(info.get("duration_ms") or 0)
-    head = f"Now listening to {title}" if title else "Now playing"
-    if artist:
-        head = f"{head} — {artist}"
-    if dur > 0:
-        return f"🎵 {head} ({_fmt_time(pos)} / {_fmt_time(dur)})"
-    return f"🎵 {head}"
+@dataclass(frozen=True)
+class Track:
+    title: str
+    artist: str
+    album: str
+    app_name: str
+    state: str
+    position_ms: int
+    duration_ms: int
+    art_mem_id: str | None
+    icon_mem_id: str | None
 
-
-def _render_card(
-    info: dict,
-    art_id: str | None,
-    icon_id: str | None,
-    *,
-    mime_type: str,
-    display_name: str,
-) -> dict:
-    """Full-bleed cover art + dark dominant-color vignette + bottom-left white text."""
-    pad = 32
-    content_w = 512 - pad * 2
-    title = (info.get("title") or "").strip() or "Now Playing"
-    subtitle = (info.get("artist") or info.get("album") or "").strip()
-    meta = (info.get("app_name") or info.get("package") or "").strip()
-    state = (info.get("state") or "").strip()
-    badge = state.capitalize() if state and state != "unknown" else None
-    pos = int(info.get("position_ms") or 0)
-    dur = int(info.get("duration_ms") or 0)
-
-    layers: list[dict] = []
-    if art_id:
-        layers.append({"type": "image", "mem_id": art_id, "x": 0, "y": 0, "w": 512, "h": 512, "scale": "cover"})
-    # Dominant-color dark radial vignette + bottom gradient so white text always reads clearly.
-    layers.append(
-        {
-            "type": "gradient",
-            "direction": "radial",
-            "colors": ["dominant_dark:18", "dominant_dark:C8"],
-            "stops": [0.25, 1.0],
-            "radius_px": 370,
-        }
-    )
-    layers.append(
-        {
-            "type": "gradient",
-            "direction": "bottom",
-            "colors": ["dominant_dark:00", "dominant_dark:A8", "dominant_dark:EB"],
-            "stops": [0.22, 0.62, 1.0],
-        }
-    )
-
-    # Top row: icon + app name on left, status pill flush right (same padding).
-    meta_x = pad
-    if icon_id:
-        layers.append(
-            {"type": "image", "mem_id": icon_id, "x": pad, "y": pad, "w": 28, "h": 28, "radius": 6, "scale": "contain"}
+    @classmethod
+    def from_dict(cls, raw: dict) -> "Track":
+        return cls(
+            title=raw.get("title", ""),
+            artist=raw.get("artist", ""),
+            album=raw.get("album", ""),
+            app_name=raw.get("app_name", ""),
+            state=raw.get("state", ""),
+            position_ms=raw.get("position_ms", 0),
+            duration_ms=raw.get("duration_ms", 0),
+            art_mem_id=raw.get("art_mem_id"),
+            icon_mem_id=raw.get("icon_mem_id"),
         )
-        meta_x = pad + 38
-    if meta:
+
+    @property
+    def display_title(self) -> str:
+        return self.title or "Now Playing"
+
+    @property
+    def subtitle(self) -> str:
+        return self.artist or self.album
+
+    @property
+    def badge(self) -> str | None:
+        return self.state.capitalize() if self.state and self.state != "unknown" else None
+
+    @property
+    def caption(self) -> str:
+        head = f"Now listening to {self.title}" if self.title else "Now playing"
+        if self.artist:
+            head = f"{head} — {self.artist}"
+        return f"🎵 {head}"
+
+    @property
+    def temp_ids(self) -> tuple[str, ...]:
+        return tuple(mid for mid in (self.art_mem_id, self.icon_mem_id) if mid)
+
+    def _background_layers(self) -> list[dict]:
+        layers: list[dict] = []
+        if self.art_mem_id:
+            layers.append(
+                {"type": "image", "mem_id": self.art_mem_id, "x": 0, "y": 0, "w": SIZE, "h": SIZE, "scale": "cover"}
+            )
+        # Dominant-color dark radial vignette + bottom gradient so white text stays legible.
+        layers.append(
+            {
+                "type": "gradient",
+                "direction": "radial",
+                "colors": ["dominant_dark:18", "dominant_dark:C8"],
+                "stops": [0.25, 1.0],
+                "radius_px": 370,
+            }
+        )
+        layers.append(
+            {
+                "type": "gradient",
+                "direction": "bottom",
+                "colors": ["dominant_dark:00", "dominant_dark:A8", "dominant_dark:EB"],
+                "stops": [0.22, 0.62, 1.0],
+            }
+        )
+        return layers
+
+    def _header_layers(self) -> list[dict]:
+        layers: list[dict] = []
+        meta_x = PAD
+        if self.icon_mem_id:
+            layers.append(
+                {
+                    "type": "image",
+                    "mem_id": self.icon_mem_id,
+                    "x": PAD,
+                    "y": PAD,
+                    "w": 28,
+                    "h": 28,
+                    "radius": 6,
+                    "scale": "contain",
+                }
+            )
+            meta_x = PAD + 38
+        badge = self.badge
+        if self.app_name:
+            layers.append(
+                {
+                    "type": "text",
+                    "text": self.app_name,
+                    "x": meta_x,
+                    "y": PAD + 2,
+                    "max_w": SIZE - PAD - meta_x - (110 if badge else 0),
+                    "size": 21,
+                    "color": "#E6FFFFFF",
+                    "bold": True,
+                }
+            )
+        if badge:
+            layers.append(
+                {
+                    "type": "pill",
+                    "text": badge,
+                    "right": SIZE - PAD,
+                    "y": PAD - 3,
+                    "size": 17,
+                    "h_pad": 13,
+                    "v_pad": 6,
+                    "bg": "dominant_dark:99",
+                    "color": "#FFFFFF",
+                }
+            )
+        return layers
+
+    def _footer_layers(self) -> list[dict]:
+        layers: list[dict] = []
+        y = SIZE - PAD
+        if self.duration_ms > 0:
+            layers.extend(
+                [
+                    {
+                        "type": "text",
+                        "text": _fmt_time(self.position_ms),
+                        "x": PAD,
+                        "y": y,
+                        "max_w": 120,
+                        "size": 19,
+                        "color": "#CCFFFFFF",
+                        "anchor": "bottom",
+                    },
+                    {
+                        "type": "text",
+                        "text": _fmt_time(self.duration_ms),
+                        "x": SIZE - PAD - 120,
+                        "y": y,
+                        "max_w": 120,
+                        "size": 19,
+                        "color": "#CCFFFFFF",
+                        "align": "right",
+                        "anchor": "bottom",
+                    },
+                    {
+                        "type": "progress",
+                        "x": PAD,
+                        "y": y - 38,
+                        "w": CONTENT_W,
+                        "h": 8,
+                        "value": self.position_ms,
+                        "total": self.duration_ms,
+                        "bg": "#48FFFFFF",
+                        "fg": "#FFFFFF",
+                    },
+                ]
+            )
+            y -= 56
+        if self.subtitle:
+            layers.append(
+                {
+                    "type": "text",
+                    "text": self.subtitle,
+                    "x": PAD,
+                    "y": y,
+                    "max_w": CONTENT_W,
+                    "size": 25,
+                    "color": "#DCFFFFFF",
+                    "anchor": "bottom",
+                    "max_lines": 1,
+                }
+            )
+            y -= 36
         layers.append(
             {
                 "type": "text",
-                "text": meta,
-                "x": meta_x,
-                "y": pad + 2,
-                "max_w": 512 - pad - meta_x - (110 if badge else 0),
-                "size": 21,
-                "color": "#E6FFFFFF",
-                "bold": True,
-            }
-        )
-    if badge:
-        layers.append(
-            {
-                "type": "pill",
-                "text": badge,
-                "right": 512 - pad,
-                "y": pad - 3,
-                "size": 17,
-                "h_pad": 13,
-                "v_pad": 6,
-                "bg": "dominant_dark:99",
+                "text": self.display_title,
+                "x": PAD,
+                "y": y,
+                "max_w": CONTENT_W,
+                "size": 38,
                 "color": "#FFFFFF",
+                "bold": True,
+                "anchor": "bottom",
+                "max_lines": 2,
             }
         )
+        return layers
 
-    # Bottom-left stacked layout (anchored from bottom up with matching pad).
-    y_cursor = 512 - pad
-    if dur > 0:
-        layers.append(
-            {
-                "type": "text",
-                "text": _fmt_time(pos),
-                "x": pad,
-                "y": y_cursor,
-                "max_w": 120,
-                "size": 19,
-                "color": "#CCFFFFFF",
-                "anchor": "bottom",
-            }
-        )
-        layers.append(
-            {
-                "type": "text",
-                "text": _fmt_time(dur),
-                "x": 512 - pad - 120,
-                "y": y_cursor,
-                "max_w": 120,
-                "size": 19,
-                "color": "#CCFFFFFF",
-                "align": "right",
-                "anchor": "bottom",
-            }
-        )
-        y_cursor -= 30
-        layers.append(
-            {
-                "type": "progress",
-                "x": pad,
-                "y": y_cursor - 8,
-                "w": content_w,
-                "h": 8,
-                "value": pos,
-                "total": dur,
-                "bg": "#48FFFFFF",
-                "fg": "#FFFFFF",
-            }
-        )
-        y_cursor -= 26
-    if subtitle:
-        layers.append(
-            {
-                "type": "text",
-                "text": subtitle,
-                "x": pad,
-                "y": y_cursor,
-                "max_w": content_w,
-                "size": 25,
-                "color": "#DCFFFFFF",
-                "anchor": "bottom",
-                "max_lines": 1,
-            }
-        )
-        y_cursor -= 36
-    layers.append(
-        {
-            "type": "text",
-            "text": title,
-            "x": pad,
-            "y": y_cursor,
-            "max_w": content_w,
-            "size": 38,
-            "color": "#FFFFFF",
-            "bold": True,
-            "anchor": "bottom",
-            "max_lines": 2,
-        }
-    )
+    def build_layers(self) -> list[dict]:
+        return [*self._background_layers(), *self._header_layers(), *self._footer_layers()]
 
-    return sdk.mem.render_layers(
-        layers,
-        width=512,
-        height=512,
-        radius=56,
-        bg="dominant_dark",
-        dominant_from=art_id,
-        format="webp",
-        quality=75,
-        display_name=display_name,
-        mime_type=mime_type,
-        max_bytes=95_000,
-    )
+    async def render_card(self, *, as_image: bool) -> tuple[dict, str]:
+        if as_image:
+            fmt, mime_type, display_name, radius, max_bytes = "jpeg", "image/jpeg", "now_playing.jpg", 0, 0
+        else:
+            fmt, mime_type, display_name, radius, max_bytes = "webp", "image/webp.wasticker", "now_playing.webp", 56, 95_000
+        card = await sdk.mem.render_layers(
+            self.build_layers(),
+            width=SIZE,
+            height=SIZE,
+            radius=radius,
+            bg="dominant_dark",
+            dominant_from=self.art_mem_id,
+            format=fmt,
+            quality=75,
+            display_name=display_name,
+            mime_type=mime_type,
+            max_bytes=max_bytes,
+        )
+        return card, mime_type
+
+
+async def _cleanup_temp(track: Track) -> None:
+    for mid in track.temp_ids:
+        try:
+            await sdk.mem.delete(mid)
+        except SdkError:
+            pass
+
+
+async def _send_card(ctx, track: Track, *, as_image: bool) -> None:
+    card: dict | None = None
+    try:
+        card, mime_type = await track.render_card(as_image=as_image)
+        card_id = card.get("mem_id")
+        if not card_id:
+            await ctx.insert(track.caption)
+            sdk.toast("Card render failed")
+            return
+        await sdk.commit_media(
+            card_id,
+            mime_type=mime_type,
+            target_package=ctx.package,
+            description="Now Playing",
+        )
+    except PermissionDenied:
+        sdk.toast("Enable Media Keyboard in Settings")
+    except SdkError as err:
+        kb = f" ({int(card.get('size', 0)) // 1024}KB)" if card else ""
+        label = "Image" if as_image else "Sticker"
+        sdk.toast(f"{label} insert failed: {err.reason}{kb}")
+    finally:
+        await _cleanup_temp(track)
 
 
 @s.cmd("now", suffix="$", match="start")
-def now_playing(ctx):
-    want_stk = "-stk" in ctx.flags
-    want_img = "-img" in ctx.flags
-
+async def now_playing(ctx):
+    gen_card = "-stk" in ctx.flags or "-img" in ctx.flags
     try:
-        info = sdk.now_playing(include_art=(want_img or want_stk))
-
-        if not info:
-            sdk.toast("Nothing playing right now")
-            return
-
+        info = await sdk.now_playing(include_art=gen_card)
     except PermissionDenied:
         sdk.toast("Grant Notification Access in Settings")
         return
@@ -215,49 +288,13 @@ def now_playing(ctx):
         sdk.toast("Could not read media info")
         return
 
-    caption = _format_caption(info)
-
-    if not want_img and not want_stk:
-        ctx.insert(caption)
+    if not info:
+        sdk.toast("Nothing playing right now")
         return
 
-    art_id = info.get("art_mem_id")
-    icon_id = info.get("icon_mem_id")
-    card = None
-    mime_type = "image/webp.wasticker" if want_stk else "image/webp"
+    track = Track.from_dict(info)
+    if not gen_card:
+        await ctx.insert(track.caption)
+        return
 
-    try:
-        card = _render_card(
-            info,
-            art_id,
-            icon_id,
-            mime_type=mime_type,
-            display_name="now_playing.webp",
-        )
-        card_id = card.get("mem_id")
-
-        if not card_id:
-            ctx.insert(caption)
-            sdk.toast("Card render failed")
-            return
-
-        sdk.commit_media(
-            card_id,
-            mime_type=mime_type,
-            target_package=ctx.package,
-            description="Now Playing",
-        )
-
-    except PermissionDenied:
-        sdk.toast("Enable Media Keyboard in Settings")
-    except SdkError as err:
-        kb = f" ({int(card.get('size', 0)) // 1024}KB)" if card else ""
-        label = "Sticker" if want_stk else "Image"
-        sdk.toast(f"{label} failed: {err.reason}{kb}")
-    finally:
-        for mid in (art_id, icon_id):
-            if mid:
-                try:
-                    sdk.mem.delete(mid)
-                except SdkError:
-                    pass
+    await _send_card(ctx, track, as_image="-img" in ctx.flags)

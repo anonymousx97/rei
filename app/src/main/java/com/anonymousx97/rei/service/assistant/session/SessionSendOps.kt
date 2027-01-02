@@ -115,7 +115,8 @@ internal class SessionSendOps(
                     }
                     if (!liveSession.replyMetaJson.isNullOrBlank()) {
                         val budgetMs = minOf(ctx.getModuleReplyLookupMaxMs(liveSession.moduleId), SessionContextOps.MAX_REPLY_SCROLL_BUDGET_MS)
-                        withContext(Dispatchers.Main) { ctx.contextOverlay.show(ctx.service.getString(R.string.overlay_finding_context)) }
+                        val anchor = PromptAnchorResolver.resolve(ctx.service, ctx.screenBridge, null, liveSession.originPackage)
+                        withContext(Dispatchers.Main) { ctx.contextOverlay.show(ctx.service.getString(R.string.overlay_finding_context), anchor) }
                         val tag = try {
                             ctx.appAdapterHost.beforeInsert(liveSession, budgetMs)
                         } finally {
@@ -199,10 +200,10 @@ internal class SessionSendOps(
                 }
             }
             val (confirmChoice, edited) = try {
-                ctx.promptOverlay.setNextPromptAnchor(promptAnchor)
+                ctx.promptOverlay.setNextPromptAnchor(promptAnchor, moduleId)
                 ctx.appAdapterHost.confirmSend(preEffective, output)
             } finally {
-                ctx.promptOverlay.setNextPromptAnchor(null)
+                ctx.promptOverlay.setNextPromptAnchor(null, moduleId)
             }
             // Allow window focus to return from the overlay/IME to the target app.
             if (confirmChoice == "allow" || confirmChoice == "insert") {
@@ -290,7 +291,8 @@ internal class SessionSendOps(
             }
             if (!effectiveSession.replyMetaJson.isNullOrBlank()) {
                 val budgetMs = minOf(ctx.getModuleReplyLookupMaxMs(moduleId), SessionContextOps.MAX_REPLY_SCROLL_BUDGET_MS)
-                withContext(Dispatchers.Main) { ctx.contextOverlay.show(ctx.service.getString(R.string.overlay_finding_context)) }
+                val anchor = PromptAnchorResolver.resolve(ctx.service, ctx.screenBridge, null, effectiveSession.originPackage)
+                withContext(Dispatchers.Main) { ctx.contextOverlay.show(ctx.service.getString(R.string.overlay_finding_context), anchor) }
                 val tag = try {
                     ctx.appAdapterHost.beforeInsert(effectiveSession, budgetMs)
                 } finally {
@@ -310,10 +312,16 @@ internal class SessionSendOps(
                 true to null
             } else {
                 val failReason = reason ?: "send_click_failed"
-                ctx.deferSendNotification(effectiveSession, finalOutput, failReason)
-                if (markDone) ctx.markLiveSessionDone(sessionId, live)
-                ctx.showToast(ctx.service.getString(R.string.toast_send_failed_reason, failReason))
-                false to failReason
+                if (failReason == "paused" || failReason == "worker_died" || failReason == "service_disconnected") {
+                    if (markDone) ctx.markLiveSessionDone(sessionId, live)
+                    ctx.showToast(ctx.service.getString(R.string.toast_session_paused))
+                    false to "paused"
+                } else {
+                    ctx.deferSendNotification(effectiveSession, finalOutput, failReason)
+                    if (markDone) ctx.markLiveSessionDone(sessionId, live)
+                    ctx.showToast(ctx.service.getString(R.string.toast_send_failed_reason, failReason))
+                    false to failReason
+                }
             }
         }
     }
@@ -362,7 +370,7 @@ internal class SessionSendOps(
         live?.expectedInputText = ""
         LogBuffer.log("Session", "send_ok id=${session.id.take(8)}")
         ctx.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-        ctx.statsManager.recordUsage(session.trigger)
+        ctx.statsManager.recordUsage(session.commandName)
         return true to null
     }
 

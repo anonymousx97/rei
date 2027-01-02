@@ -9,10 +9,10 @@ from . import _state
 class DeviceClient:
     """Built-in Android device controls gated by Global Pause + OS Settings grants."""
 
-    def _call(self, action: str, arg: Any = None) -> Any:
+    async def _call(self, action: str, arg: Any = None) -> Any:
         raw_arg = None if arg is None else (arg if isinstance(arg, str) else json.dumps(arg))
         scope = _state.get_scope()
-        return _state.invoke(
+        return await _state.invoke(
             "deviceControl",
             scope.module_id,
             action,
@@ -21,56 +21,56 @@ class DeviceClient:
             check_paused=True,
         )
 
-    def get_volume(self, stream: str = "music") -> dict[str, Any]:
-        return dict(self._call("get_volume", str(stream)) or {})
+    async def get_volume(self, stream: str = "music") -> dict[str, Any]:
+        return await self._call("get_volume", stream)
 
-    def set_volume(self, stream: str, level: int) -> bool:
-        return bool(self._call("set_volume", {"stream": str(stream), "level": int(level)}))
+    async def set_volume(self, stream: str, level: int) -> bool:
+        return bool(await self._call("set_volume", {"stream": stream, "level": level}))
 
-    def get_ringer_mode(self) -> str:
-        return str(self._call("get_ringer_mode") or "normal")
+    async def get_ringer_mode(self) -> str:
+        return await self._call("get_ringer_mode")
 
-    def set_ringer_mode(self, mode: str) -> bool:
-        return bool(self._call("set_ringer_mode", str(mode)))
+    async def set_ringer_mode(self, mode: str) -> bool:
+        return bool(await self._call("set_ringer_mode", mode))
 
-    def get_dnd(self) -> str:
-        return str(self._call("get_dnd") or "off")
+    async def get_dnd(self) -> str:
+        return await self._call("get_dnd")
 
-    def set_dnd(self, mode: str) -> bool:
-        return bool(self._call("set_dnd", str(mode)))
+    async def set_dnd(self, mode: str) -> bool:
+        return bool(await self._call("set_dnd", mode))
 
-    def get_brightness(self) -> int:
-        return int(self._call("get_brightness") or 0)
+    async def get_brightness(self) -> int:
+        return await self._call("get_brightness")
 
-    def set_brightness(self, level: int) -> bool:
-        return bool(self._call("set_brightness", int(level)))
+    async def set_brightness(self, level: int) -> bool:
+        return bool(await self._call("set_brightness", level))
 
-    def get_auto_brightness(self) -> bool:
-        return bool(self._call("get_auto_brightness"))
+    async def get_auto_brightness(self) -> bool:
+        return bool(await self._call("get_auto_brightness"))
 
-    def set_auto_brightness(self, enabled: bool) -> bool:
-        return bool(self._call("set_auto_brightness", bool(enabled)))
+    async def set_auto_brightness(self, enabled: bool) -> bool:
+        return bool(await self._call("set_auto_brightness", enabled))
 
-    def get_screen_timeout(self) -> int:
-        return int(self._call("get_screen_timeout") or 0)
+    async def get_screen_timeout(self) -> int:
+        return await self._call("get_screen_timeout")
 
-    def set_screen_timeout(self, seconds: int) -> bool:
-        return bool(self._call("set_screen_timeout", int(seconds)))
+    async def set_screen_timeout(self, seconds: int) -> bool:
+        return bool(await self._call("set_screen_timeout", seconds))
 
-    def get_auto_rotate(self) -> bool:
-        return bool(self._call("get_auto_rotate"))
+    async def get_auto_rotate(self) -> bool:
+        return bool(await self._call("get_auto_rotate"))
 
-    def set_auto_rotate(self, enabled: bool) -> bool:
-        return bool(self._call("set_auto_rotate", bool(enabled)))
+    async def set_auto_rotate(self, enabled: bool) -> bool:
+        return bool(await self._call("set_auto_rotate", enabled))
 
-    def set_flashlight(self, enabled: bool) -> bool:
-        return bool(self._call("set_flashlight", bool(enabled)))
+    async def set_flashlight(self, enabled: bool) -> bool:
+        return bool(await self._call("set_flashlight", enabled))
 
-    def get_battery(self) -> dict[str, Any]:
-        return dict(self._call("get_battery") or {})
+    async def get_battery(self) -> dict[str, Any]:
+        return await self._call("get_battery")
 
-    def get_network(self) -> dict[str, Any]:
-        return dict(self._call("get_network") or {})
+    async def get_network(self) -> dict[str, Any]:
+        return await self._call("get_network")
 
 
 device = DeviceClient()

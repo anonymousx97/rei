@@ -38,6 +38,39 @@ class LogBufferTest {
     }
 
     @Test
+    fun verboseAndTraceLinesAreAlwaysCapturedAndFilteredByFlag() {
+        LogBuffer.log("Modules", "summary")
+        LogBuffer.logVerbose("Modules", "builtins [bundled]: copy.py")
+        LogBuffer.logTrace("Modules", "Traceback (most recent call last):\n  File \"a.py\", line 1\nAttributeError: x")
+
+        val normal = LogBuffer.dump(includeVerbose = false)
+        assertTrue(normal.contains("summary"))
+        assertFalse(normal.contains("copy.py"))
+        assertFalse(normal.contains("Traceback"))
+
+        val verbose = LogBuffer.dump(includeVerbose = true)
+        assertTrue(verbose.contains("summary"))
+        assertTrue(verbose.contains("builtins [bundled]: copy.py"))
+        assertTrue(verbose.contains("Traceback (most recent call last):"))
+        assertTrue(verbose.contains("AttributeError: x"))
+    }
+
+    @Test
+    fun logErrorKeepsFullStackTraceInVerboseAndHeaderInNormal() {
+        val cause = IllegalStateException("root cause")
+        val error = RuntimeException("outer failure", cause)
+        LogBuffer.logError("Python", "init failed", error)
+
+        val normal = LogBuffer.dump(includeVerbose = false)
+        assertTrue(normal.contains("ERROR init failed: java.lang.RuntimeException: outer failure"))
+        assertFalse(normal.contains("    at "))
+
+        val verbose = LogBuffer.dump(includeVerbose = true)
+        assertTrue(verbose.contains("at "))
+        assertTrue(verbose.contains("Caused by: java.lang.IllegalStateException: root cause"))
+    }
+
+    @Test
     fun clearEmptiesBuffer() {
         LogBuffer.log("Test", "hello")
         assertEquals(1, LogBuffer.size())

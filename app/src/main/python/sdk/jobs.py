@@ -24,17 +24,17 @@ class JobInfo:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> JobInfo:
         return cls(
-            id=str(data.get("id") or ""),
-            task_id=str(data.get("task_id") or ""),
-            kind=str(data.get("kind") or ""),
-            value=str(data.get("value") or ""),
+            id=data.get("id", ""),
+            task_id=data.get("task_id", ""),
+            kind=data.get("kind", ""),
+            value=data.get("value", ""),
             enabled=bool(data.get("enabled", True)),
             paused=bool(data.get("paused", False)),
-            next_run_at=int(data["next_run_at"]) if isinstance(data.get("next_run_at"), (int, float)) else None,
-            last_run_at=int(data["last_run_at"]) if isinstance(data.get("last_run_at"), (int, float)) else None,
-            run_count=int(data.get("run_count") or 0),
-            last_error=str(data["last_error"]) if data.get("last_error") else None,
-            source=str(data.get("source") or "plugin"),
+            next_run_at=data.get("next_run_at"),
+            last_run_at=data.get("last_run_at"),
+            run_count=data.get("run_count", 0),
+            last_error=data.get("last_error"),
+            source=data.get("source", "plugin"),
         )
 
 
@@ -53,7 +53,7 @@ def _dump_json_args(args: tuple[Any, ...] | list[Any], kwargs: dict[str, Any] | 
 class JobsClient:
     """Client for Kotlin's reboot-safe AlarmManager task scheduler (`filesDir/python/tasks/`)."""
 
-    def schedule(
+    async def schedule(
         self,
         task_id: str,
         *,
@@ -69,26 +69,25 @@ class JobsClient:
         allow_multiple: bool = False,
         id: str | None = None,
     ) -> str:
-        clean_task = str(task_id or "").strip()
+        clean_task = task_id.strip()
         if not clean_task:
             raise ValueError("task_id must be a non-empty string")
-        modes = [
-            ("every", str(int(every_s))) if every_s is not None else None,
-            ("after", str(int(after_s))) if after_s is not None else None,
-            ("at", str(float(at))) if at is not None else None,
-            ("cron", str(cron).strip()) if cron is not None else None,
-            ("event", str(event).strip()) if event is not None else None,
-            ("on_launch", str(on_launch).strip()) if on_launch is not None else None,
-            ("on_leave", str(on_leave).strip()) if on_leave is not None else None,
-        ]
-        chosen = [m for m in modes if m is not None]
-        if len(chosen) != 1 or not chosen[0][1]:
+        raw_modes = {
+            "every": every_s,
+            "after": after_s,
+            "at": at,
+            "cron": cron.strip() if cron is not None else None,
+            "event": event.strip() if event is not None else None,
+            "on_launch": on_launch.strip() if on_launch is not None else None,
+            "on_leave": on_leave.strip() if on_leave is not None else None,
+        }
+        chosen = [(k, v) for k, v in raw_modes.items() if v is not None]
+        if len(chosen) != 1 or chosen[0][1] == "":
             raise ValueError("Provide exactly one of every_s, after_s, at, cron, event, on_launch, or on_leave")
-        kind, value = chosen[0]
-        if kind == "every" and int(value) <= 0:
-            raise ValueError("every_s must be positive")
-        if kind == "after" and int(value) <= 0:
-            raise ValueError("after_s must be positive")
+        kind, raw_val = chosen[0]
+        if kind in ("every", "after") and int(raw_val) <= 0:
+            raise ValueError(f"{kind}_s must be positive")
+        value = str(float(raw_val)) if kind == "at" else str(raw_val)
 
         args_json, kwargs_json = _dump_json_args(args, kwargs)
         spec: dict[str, Any] = {
@@ -103,7 +102,7 @@ class JobsClient:
             spec["id"] = str(id).strip()
         scope = _state.get_scope()
         return str(
-            _state.invoke(
+            await _state.invoke(
                 "jobSchedule",
                 scope.module_id,
                 json.dumps(spec, ensure_ascii=False),
@@ -112,14 +111,14 @@ class JobsClient:
             )
         )
 
-    def run(self, task_id: str, *args: Any, **kwargs: Any) -> bool:
-        clean_task = str(task_id or "").strip()
+    async def run(self, task_id: str, *args: Any, **kwargs: Any) -> bool:
+        clean_task = task_id.strip()
         if not clean_task:
             raise ValueError("task_id must be a non-empty string")
         args_json, kwargs_json = _dump_json_args(args, kwargs)
         scope = _state.get_scope()
         return bool(
-            _state.invoke(
+            await _state.invoke(
                 "jobRunNow",
                 scope.module_id,
                 clean_task,
@@ -130,18 +129,18 @@ class JobsClient:
             )
         )
 
-    def list(self) -> list[JobInfo]:
-        raw = _state.invoke("jobList", action="jobs.list") or []
+    async def list(self) -> list[JobInfo]:
+        raw = await _state.invoke("jobList", action="jobs.list") or []
         return [JobInfo.from_dict(item) for item in raw if isinstance(item, dict)]
 
-    def cancel(self, job_id: str) -> bool:
-        return bool(_state.invoke("jobCancel", str(job_id), action="jobs.cancel"))
+    async def cancel(self, job_id: str) -> bool:
+        return bool(await _state.invoke("jobCancel", str(job_id), action="jobs.cancel"))
 
-    def pause(self, job_id: str) -> bool:
-        return bool(_state.invoke("jobSetPaused", str(job_id), True, action="jobs.pause"))
+    async def pause(self, job_id: str) -> bool:
+        return bool(await _state.invoke("jobSetPaused", str(job_id), True, action="jobs.pause"))
 
-    def resume(self, job_id: str) -> bool:
-        return bool(_state.invoke("jobSetPaused", str(job_id), False, action="jobs.resume"))
+    async def resume(self, job_id: str) -> bool:
+        return bool(await _state.invoke("jobSetPaused", str(job_id), False, action="jobs.resume"))
 
 
 jobs = JobsClient()

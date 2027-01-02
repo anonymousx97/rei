@@ -13,8 +13,8 @@ s = sdk.app.session("*")
 
 
 @s.cmd("replace", match="end", auto_clear=False)
-def replace(ctx):
+async def replace(ctx):
     try:
-        ctx.paste("", undo_text=ctx.before)
+        await ctx.paste("", undo_text=ctx.before)
     except SdkError as exc:
         sdk.toast("Clipboard is empty" if exc.reason == "empty" else "Could not replace text")

@@ -10,6 +10,7 @@ import com.anonymousx97.rei.service.PromptStyle
 import com.anonymousx97.rei.service.ime.Dialog
 import com.anonymousx97.rei.service.ime.ImeCommon
 import com.anonymousx97.rei.service.ime.Sticker
+import kotlinx.coroutines.sync.Mutex
 
 /**
  * Coordinates guarded `MediaImeService` swaps by delegating to `service/ime/`
@@ -22,6 +23,9 @@ internal class ImeMediaCommiter(
     private val isDestroyed: () -> Boolean
 ) {
     private val swapLock = Any()
+
+    /** Serializes all IME swaps (`commitMedia`, `Dialog.showPrompt`) and fallback `PromptOverlay` dialogs FIFO. */
+    internal val promptImeMutex = Mutex()
 
     @Volatile
     private var activePreviousIme: String? = null

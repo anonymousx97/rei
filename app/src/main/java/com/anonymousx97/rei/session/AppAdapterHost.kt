@@ -2,7 +2,9 @@ package com.anonymousx97.rei.session
 
 import com.anonymousx97.rei.manager.LogBuffer
 import com.anonymousx97.rei.module.ModuleLimits
-import com.anonymousx97.rei.py.PythonHost
+import com.anonymousx97.rei.py.PythonWorkerClient
+import com.anonymousx97.rei.py.SnapshotEncoder
+import com.anonymousx97.rei.service.ScreenSnapshot
 import java.io.Closeable
 
 /**
@@ -17,20 +19,27 @@ import java.io.Closeable
  * - Never call any method on the main thread.
  */
 internal class AppAdapterHost(
-    private val pythonHost: PythonHost,
+    private val pythonHost: PythonWorkerClient,
     private val isHostBlocked: () -> Boolean = { false }
 ) : Closeable {
 
     fun captureContext(
         packageName: String?,
-        moduleId: String? = null
+        moduleId: String? = null,
+        preCaptured: ScreenSnapshot? = null
     ): ChatSnapshotData {
         val pkg = packageName?.takeIf { it.isNotBlank() }
             ?: return ChatSnapshotData(CapturedContext(ChatFingerprint.generic("")))
         if (isHostBlocked() || !ModuleLimits.isValidPackageName(pkg)) {
             return ChatSnapshotData(CapturedContext(ChatFingerprint.generic(pkg)))
         }
-        val rawJson = pythonHost.callAdapter(pkg, "extract_context")
+        val rawJson = if (preCaptured != null) {
+            // Preserve node ref/parent relationships required by adapter row & header parsing.
+            val snapJson = SnapshotEncoder.encode(preCaptured, includeRef = true).toString()
+            pythonHost.callAdapter(pkg, "extract_context", snapJson)
+        } else {
+            pythonHost.callAdapter(pkg, "extract_context")
+        }
         if (rawJson == null) logAdapterErrorIfAny(pkg, "extract_context")
         return ChatFingerprintParser.fromAdapterJson(pkg, rawJson)
     }
@@ -47,7 +56,7 @@ internal class AppAdapterHost(
         val adapterChoice = pythonHost.callAdapter(
             pkg,
             "confirm_send",
-            session.trigger,
+            session.commandName,
             text,
             chatLabel,
             session.replyMetaJson
@@ -55,7 +64,7 @@ internal class AppAdapterHost(
         val raw = adapterChoice ?: pythonHost.callSdk(
             "sdk.dialog",
             "default_confirm_send",
-            session.trigger,
+            session.commandName,
             text,
             chatLabel,
             session.replyMetaJson
@@ -113,7 +122,18 @@ internal class AppAdapterHost(
             logAdapterErrorIfAny(pkg, "click_send")
             return false to "no_send_adapter"
         }
-        return if (result == "sent") true to null else false to result
+        val trimmed = result.trim()
+        if (trimmed == "sent") return true to null
+        if (trimmed.startsWith("{")) {
+            val code = try {
+                val obj = org.json.JSONObject(trimmed)
+                obj.optString("code", "").ifBlank { obj.optString("reason", "send_click_failed") }
+            } catch (_: Exception) {
+                "send_click_failed"
+            }
+            return false to code
+        }
+        return false to trimmed
     }
 
     private fun logAdapterErrorIfAny(pkg: String, fn: String) {
@@ -137,8 +157,6 @@ internal class AppAdapterHost(
             "before_insert",
             session.fingerprint.key.orEmpty(),
             session.fingerprint.kind.orEmpty(),
-            session.fingerprint.subtitle.orEmpty(),
-            session.fingerprint.subtitleIsList,
             replyJson,
             clampedBudget
         ) ?: "warn:not_found"

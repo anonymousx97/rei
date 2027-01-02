@@ -39,12 +39,9 @@ internal object CardLayerRenderer {
         val radius = spec.optDouble("radius", 0.0).toFloat().coerceIn(0f, minOf(width, height) / 2f)
         val quality = spec.optInt("quality", 85).coerceIn(30, 95)
         val maxBytes = spec.optInt("max_bytes", 0).coerceAtLeast(0)
-        val formatName = spec.optString("format", "webp").trim().lowercase()
-        val isWebp = formatName == "webp"
-        val defaultName = if (isWebp) "card.webp" else "card.jpg"
-        val displayName = spec.optString("display_name", defaultName).ifBlank { defaultName }.take(64)
-        val defaultMime = if (isWebp) "image/webp" else "image/jpeg"
-        val mimeType = spec.optString("mime_type", defaultMime).trim().ifBlank { defaultMime }.take(128)
+        val outputFormat = CardRenderer.resolveOutputFormat(spec.optString("format", "webp"))
+        val displayName = spec.optString("display_name", outputFormat.defaultName).ifBlank { outputFormat.defaultName }.take(64)
+        val mimeType = spec.optString("mime_type", outputFormat.defaultMime).trim().ifBlank { outputFormat.defaultMime }.take(128)
         val layers = spec.optJSONArray("layers") ?: return null to "invalid_args"
 
         val bitmapCache = HashMap<String, Bitmap?>()
@@ -108,7 +105,7 @@ internal object CardLayerRenderer {
                 app = app,
                 moduleId = moduleId,
                 bitmap = outBmp,
-                isWebp = isWebp,
+                outputFormat = outputFormat,
                 quality = quality,
                 mimeType = mimeType,
                 displayName = displayName,

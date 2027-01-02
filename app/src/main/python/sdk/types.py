@@ -4,9 +4,27 @@ import json
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cached_property
-from typing import Any
+from typing import Any, Self
 
 from .errors import ActionFailed, AdapterError
+
+
+class Command(str):
+    """Command name string carrying its opening/closing trigger metadata."""
+
+    prefix: str
+    suffix: str | None
+
+    def __new__(cls, name: str, prefix: str = "", suffix: str | None = None) -> Self:
+        obj = super().__new__(cls, str(name))
+        obj.prefix = str(prefix or "")
+        obj.suffix = str(suffix) if suffix else None
+        return obj
+
+    def with_trigger(self, suffix: bool = False) -> str:
+        """Return command with opening trigger prefix (and optional closing suffix)."""
+        base = f"{self.prefix}{self}"
+        return f"{base}{self.suffix}" if (suffix and self.suffix) else base
 
 
 class ContextMatch(StrEnum):
@@ -18,7 +36,7 @@ class ContextMatch(StrEnum):
     def from_raw(cls, value: Any) -> ContextMatch:
         if isinstance(value, cls):
             return value
-        text = str(value or "").strip().upper()
+        text = str(value).strip().upper()
         try:
             return cls(text)
         except ValueError:
@@ -105,6 +123,22 @@ def _parse_first_line_flags(text: str) -> tuple[list[str], str]:
     return flags, "\n".join(lines).strip()
 
 
+def _opt_str(data: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        val = data.get(key)
+        if val:
+            return str(val)
+    return None
+
+
+def _rebind(obj: Any, *, chat: Any = None, ctx: Any = None) -> Any:
+    if ctx is not None and obj._ctx is None:
+        obj._ctx = ctx
+    if chat is not None and hasattr(obj, "chat") and obj.chat is None:
+        obj.chat = chat
+    return obj
+
+
 @dataclass
 class Chat:
     package: str = ""
@@ -125,17 +159,17 @@ class Chat:
     def title(self) -> str | None:
         return self.key
 
-    def is_same(self) -> ContextMatch:
+    async def is_same(self) -> ContextMatch:
         if self._ctx is None:
             return ContextMatch.MISMATCH
-        return self._ctx.is_same_chat()
+        return await self._ctx.is_same_chat()
 
-    def screenshot_photo(self, quality: int = 80) -> str | None:
+    async def screenshot_photo(self, quality: int = 80) -> str | None:
         if self.photo_bounds is None or not self.photo_bounds.is_valid():
             return None
         from . import screen
 
-        return screen.screenshot(bounds=self.photo_bounds.to_dict(), quality=quality)
+        return await screen.screenshot(bounds=self.photo_bounds.to_dict(), quality=quality)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -158,27 +192,23 @@ class Chat:
         ctx: Any = None,
     ) -> Chat:
         if isinstance(data, cls):
-            if ctx is not None and data._ctx is None:
-                data._ctx = ctx
+            _rebind(data, ctx=ctx)
             if package and not data.package:
                 data.package = package
             return data
         if not isinstance(data, dict):
             return cls(package=package, _ctx=ctx)
-        raw_key = data.get("key")
-        raw_kind = data.get("kind")
-        raw_sub = data.get("subtitle")
         photo_bounds = Bounds.from_dict(data.get("photo_bounds") or data.get("region_bounds"))
-        has_pfp = bool(data.get("has_pfp", False)) or (photo_bounds is not None and photo_bounds.is_valid())
+        valid_bounds = photo_bounds if (photo_bounds is not None and photo_bounds.is_valid()) else None
         return cls(
             package=str(data.get("package") or package or ""),
-            key=str(raw_key) if raw_key else None,
-            kind=str(raw_kind) if raw_kind else None,
-            subtitle=str(raw_sub) if raw_sub else None,
+            key=_opt_str(data, "key"),
+            kind=_opt_str(data, "kind"),
+            subtitle=_opt_str(data, "subtitle"),
             subtitle_is_list=bool(data.get("subtitle_is_list", False)),
             structured=bool(data.get("structured", False)),
-            has_pfp=has_pfp,
-            photo_bounds=photo_bounds if (photo_bounds is not None and photo_bounds.is_valid()) else None,
+            has_pfp=bool(data.get("has_pfp", False)) or valid_bounds is not None,
+            photo_bounds=valid_bounds,
             _ctx=ctx,
         )
 
@@ -234,15 +264,15 @@ class Message:
         next_idx = idx + 1
         return tokens[next_idx] if next_idx < len(tokens) else None
 
-    def reply(self, text: str, clear_input: bool = False, mark_done: bool = False, confirm: bool = True) -> Any:
+    async def reply(self, text: str, clear_input: bool = False, mark_done: bool = False, confirm: bool = True) -> Any:
         if self._ctx is None:
             raise AdapterError(action="reply", reason="message_not_bound")
-        return self._ctx.reply_to(self, text, clear_input=clear_input, mark_done=mark_done, confirm=confirm)
+        return await self._ctx.reply_to(self, text, clear_input=clear_input, mark_done=mark_done, confirm=confirm)
 
-    def insert(self, text: str, clear_input: bool = False, mark_done: bool = False) -> Any:
+    async def insert(self, text: str, clear_input: bool = False, mark_done: bool = False) -> Any:
         if self._ctx is None:
             raise ActionFailed(action="insert", reason="message_not_bound")
-        return self._ctx.insert(text, clear_input=clear_input, mark_done=mark_done)
+        return await self._ctx.insert(text, clear_input=clear_input, mark_done=mark_done)
 
     def to_reply_dict(self) -> dict[str, str]:
         if not self.text:
@@ -280,25 +310,18 @@ class Message:
         if data is None:
             return None
         if isinstance(data, cls):
-            if ctx is not None and data._ctx is None:
-                data._ctx = ctx
-            if chat is not None and data.chat is None:
-                data.chat = chat
-            return data
+            return _rebind(data, chat=chat, ctx=ctx)
         if not isinstance(data, dict):
             return None
         raw_snippet = data.get("snippet") if data.get("snippet") is not None else data.get("text")
         snippet = str(raw_snippet) if raw_snippet is not None else ""
-        raw_sender = data.get("sender") if data.get("sender") is not None else data.get("from_user")
-        sender = str(raw_sender) if raw_sender else None
-        is_me = bool(data.get("is_me", False)) or sender == "me"
-        raw_time = data.get("time")
+        sender = _opt_str(data, "sender", "from_user")
         return cls(
             text=snippet,
             input=snippet,
             sender=sender,
-            time=str(raw_time) if raw_time else None,
-            is_me=is_me,
+            time=_opt_str(data, "time"),
+            is_me=bool(data.get("is_me", False)) or sender == "me",
             chat=chat,
             _ctx=ctx,
         )
@@ -312,39 +335,28 @@ class Message:
         ctx: Any = None,
     ) -> Message:
         if isinstance(data, cls):
-            if ctx is not None and data._ctx is None:
-                data._ctx = ctx
-            if chat is not None and data.chat is None:
-                data.chat = chat
-            return data
+            return _rebind(data, chat=chat, ctx=ctx)
         raw_text = data.get("text")
         text = str(raw_text) if raw_text is not None else ""
         raw_input = data.get("input")
-        input_text = str(raw_input) if raw_input is not None else text
-        raw_sender = data.get("sender") if data.get("sender") is not None else data.get("from_user")
-        sender = str(raw_sender) if raw_sender else None
-        raw_time = data.get("time")
-        raw_kind = data.get("kind")
-        raw_sig = data.get("sig")
         raw_idx = data.get("index")
         quoted: Message | None = None
         if isinstance(data.get("reply_to_message"), (dict, Message)):
             quoted = cls.from_reply_dict(data["reply_to_message"], chat=chat, ctx=ctx)
         elif data.get("quoted_text") or data.get("quoted_sender"):
-            q_text = str(data.get("quoted_text") or "")
-            q_sender = str(data["quoted_sender"]) if data.get("quoted_sender") else None
-            quoted = cls(text=q_text, input=q_text, sender=q_sender, chat=chat, _ctx=ctx)
+            q_text = data.get("quoted_text", "")
+            quoted = cls(text=q_text, input=q_text, sender=_opt_str(data, "quoted_sender"), chat=chat, _ctx=ctx)
         return cls(
             text=text,
-            input=input_text,
-            sender=sender,
-            time=str(raw_time) if raw_time else None,
+            input=str(raw_input) if raw_input is not None else text,
+            sender=_opt_str(data, "sender", "from_user"),
+            time=_opt_str(data, "time"),
             is_me=bool(data.get("is_me", False)),
-            kind=str(raw_kind) if raw_kind else None,
+            kind=_opt_str(data, "kind"),
             chat=chat,
             reply_to_message=quoted,
             bounds=Bounds.from_dict(data.get("bounds")),
-            sig=str(raw_sig) if raw_sig else None,
+            sig=_opt_str(data, "sig"),
             index=int(raw_idx) if isinstance(raw_idx, int) else None,
             _ctx=ctx,
         )
@@ -381,12 +393,12 @@ class MemEntry:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MemEntry:
         return cls(
-            id=str(data.get("id") or ""),
-            mime=str(data.get("mime") or ""),
-            name=str(data.get("name") or ""),
-            size=int(data.get("size") or 0),
-            created_at=int(data.get("created_at") or 0),
-            expires_at=int(data.get("expires_at") or 0),
+            id=data.get("id", ""),
+            mime=data.get("mime", ""),
+            name=data.get("name", ""),
+            size=data.get("size", 0),
+            created_at=data.get("created_at", 0),
+            expires_at=data.get("expires_at", 0),
         )
 
 
@@ -401,9 +413,9 @@ class StorageEntry:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StorageEntry:
         return cls(
-            name=str(data.get("name") or ""),
-            path=str(data.get("path") or ""),
+            name=data.get("name", ""),
+            path=data.get("path", ""),
             dir=bool(data.get("dir", False)),
-            size=int(data.get("size") or 0),
-            mtime=int(data.get("mtime") or 0),
+            size=data.get("size", 0),
+            mtime=data.get("mtime", 0),
         )

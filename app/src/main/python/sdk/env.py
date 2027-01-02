@@ -6,11 +6,11 @@ from . import _state
 class _EnvNamespace:
     """Read-only per-plugin / per-task encrypted environment variables."""
 
-    def get(self, key: str, default: str | None = None) -> str | None:
+    async def get(self, key: str, default: str | None = None) -> str | None:
         scope = _state.get_scope()
         if not scope.module_id:
             return default
-        value = _state.invoke(
+        value = await _state.invoke(
             "envGet",
             scope.module_id,
             str(key),
@@ -19,11 +19,11 @@ class _EnvNamespace:
         )
         return default if value is None else str(value)
 
-    def keys(self) -> list[str]:
+    async def keys(self) -> list[str]:
         scope = _state.get_scope()
         if not scope.module_id:
             return []
-        data = _state.invoke(
+        data = await _state.invoke(
             "envKeys",
             scope.module_id,
             action="env_keys",

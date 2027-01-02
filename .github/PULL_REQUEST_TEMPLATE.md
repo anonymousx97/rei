@@ -14,6 +14,8 @@
 
 ## Testing
 
+- [ ] `ruff check app/src/main/python` passes (if any `.py` file was touched)
+- [ ] Diff checked against `ANTI_STUPID.md` (Python) / `ANTI_STUPID_KT.md` (Kotlin) — all rules pass
 - [ ] `pytest tests/python -v` passes (or verified in CI)
 - [ ] Tested on a real device (or noted below why CI/preview APK testing is pending)
 - [ ] Verified Global Pause, App Allowlist, and `isPassword` blocking invariants still hold
@@ -25,4 +27,4 @@
 - [ ] Focused on one task
 - [ ] No hardcoded secrets, tokens, or personal data
 - [ ] `minSdk = 24` compatible (explicit `Build.VERSION.SDK_INT` guards where needed)
-- [ ] Updated `docs/plugins.md` or `docs/adapters/*.md` if plugin/SDK/adapter APIs changed
+- [ ] Updated `docs/README.md` and affected `docs/py/` or `docs/kt/` docs if plugin/SDK/adapter/bridge APIs changed

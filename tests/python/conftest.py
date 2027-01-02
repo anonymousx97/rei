@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -30,6 +30,7 @@ class FakeHostBridge:
         self.cleared_owners: list[str] = []
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.next_responses: dict[str, str] = {}
+        self._next_notif_id = 50_000
 
     def _ok(self, data: Any = True) -> str:
         return json.dumps({"ok": True, "data": data})
@@ -39,6 +40,22 @@ class FakeHostBridge:
 
     def _pop_or(self, method: str, default: str) -> str:
         return self.next_responses.pop(method, default)
+
+    @property
+    def paused_cache(self) -> bool:
+        return self.paused
+
+    async def is_paused(self) -> bool:
+        return self.paused
+
+    async def is_context_changed(self, session_id: str) -> bool:
+        return self.context_changed
+
+    def call_nowait(self, method: str, *args: Any) -> None:
+        getattr(self, method)(*args)
+
+    async def call(self, method: str, *args: Any, timeout_s: float = 120.0) -> Any:
+        return getattr(self, method)(*args)
 
     def isPaused(self) -> bool:
         return self.paused
@@ -134,6 +151,9 @@ class FakeHostBridge:
     def toast(self, message: str) -> None:
         self.calls.append(("toast", (message,)))
 
+    def logRecord(self, tag: str, level: str, message: str, verbose: bool, trace: Any) -> None:
+        self.calls.append(("logRecord", (tag, level, message, verbose, trace)))
+
     def storageList(self, path: str) -> str:
         return self._pop_or("storageList", self._ok([]))
 
@@ -166,7 +186,9 @@ class FakeHostBridge:
         self.calls.append(("ctxSend", (session_id, text, clear_input, mark_done, reply_json, confirm)))
         return self._pop_or("ctxSend", self._ok(True))
 
-    def ctxNotify(self, module_id: Any, session_id: str, text: str, clear_input: bool, mark_done: bool, edit_id: Any) -> str:
+    def ctxNotify(
+        self, module_id: Any, session_id: str, text: str, clear_input: bool, mark_done: bool, edit_id: Any
+    ) -> str:
         self.calls.append(("ctxNotify", (session_id, text, clear_input, mark_done, edit_id)))
         return self._pop_or("ctxNotify", self._ok("notif-1"))
 
@@ -190,11 +212,16 @@ class FakeHostBridge:
         self.calls.append(("ctxFg", (session_id, preceding_text)))
         return self._pop_or("ctxFg", self._ok("done"))
 
-    def ctxWorking(self, session_id: str, label: str) -> None:
-        self.calls.append(("ctxWorking", (session_id, label)))
+    def ctxDisplay(self, session_id: str, text: str, current: float, total: float) -> str:
+        self.calls.append(("ctxDisplay", (session_id, text, current, total)))
+        return self._pop_or("ctxDisplay", self._ok(True))
 
-    def ctxStopWorking(self, session_id: str) -> None:
-        self.calls.append(("ctxStopWorking", (session_id,)))
+    def ctxDisplayHide(self, session_id: str) -> str:
+        self.calls.append(("ctxDisplayHide", (session_id,)))
+        return self._pop_or("ctxDisplayHide", self._ok(True))
+
+    def leasePing(self, kind: str, key: str) -> None:
+        self.calls.append(("leasePing", (kind, key)))
 
     def ctxCommitSend(
         self,
@@ -208,8 +235,15 @@ class FakeHostBridge:
         return self._pop_or("ctxCommitSend", self._ok(True))
 
     def showNotification(self, module_id: Any, spec_json: str) -> str:
-        self.calls.append(("showNotification", (module_id, json.loads(spec_json))))
-        return self._pop_or("showNotification", self._ok(True))
+        spec = json.loads(spec_json)
+        self.calls.append(("showNotification", (module_id, spec)))
+        req_id = spec.get("id")
+        if isinstance(req_id, int) and not isinstance(req_id, bool) and req_id > 0:
+            nid = req_id
+        else:
+            nid = self._next_notif_id
+            self._next_notif_id += 1
+        return self._pop_or("showNotification", self._ok(nid))
 
     def cancelNotification(self, notif_id: int) -> str:
         self.calls.append(("cancelNotification", (notif_id,)))
